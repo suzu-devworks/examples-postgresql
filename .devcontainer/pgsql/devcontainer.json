@@ -1,0 +1,52 @@
+// For format details, see https://aka.ms/devcontainer.json. For config options, see the
+// README at: https://github.com/devcontainers/templates/tree/main/src/dotnet
+{
+  "name": "Ubuntu with PostgreSQL",
+  "dockerComposeFile": [
+    "../compose.yaml",
+    "../compose.dev-database.yaml"
+  ],
+  "service": "dev",
+  "runServices": [
+    "dev",
+    "pgsql"
+  ],
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+  "postCreateCommand": "/bin/sh ./.devcontainer/postCreateCommand.sh",
+  "remoteUser": "vscode",
+  "features": {
+    "ghcr.io/devcontainers/features/node:2": {},
+    "ghcr.io/devcontainers/features/github-cli:1": {},
+    "ghcr.io/nlstn/devcontainer-features/psql:1": {}
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "EditorConfig.EditorConfig",
+        "streetsidesoftware.code-spell-checker",
+        "DavidAnson.vscode-markdownlint",
+        "ms-ossdata.vscode-pgsql",
+        "ReneSaarsoo.sql-formatter-vsc"
+      ],
+      "settings": {
+        "[sql]": {
+          "editor.defaultFormatter": "ReneSaarsoo.sql-formatter-vsc",
+          "editor.formatOnPaste": true,
+          "editor.formatOnSave": true
+        },
+        // Disable CodeLens for tests and references in the web devcontainer to avoid performance issues
+        "dotnet.codeLens.enableTestsCodeLens": false,
+        "dotnet.codeLens.enableReferencesCodeLens": false,
+        // SQL Formatter settings
+        "SQL-Formatter-VSCode.dataTypeCase": "upper",
+        "SQL-Formatter-VSCode.functionCase": "upper",
+        "SQL-Formatter-VSCode.identifierCase": "lower",
+        "SQL-Formatter-VSCode.keywordCase": "upper",
+        "SQL-Formatter-VSCode.dialect": "postgresql",
+        "SQL-Formatter-VSCode.expressionWidth": 120,
+        // Enable Copilot Chat code generation to use instruction files
+        "github.copilot.chat.codeGeneration.useInstructionFiles": true
+      }
+    }
+  }
+}

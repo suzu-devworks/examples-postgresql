@@ -1,0 +1,30 @@
+services:
+  pgsql:
+    # https://hub.docker.com/_/postgres
+    image: postgres:alpine
+    networks:
+      interconnect:
+        aliases:
+          - postgres
+    ports:
+      - 5432:5432
+    restart: no
+    secrets:
+      - db_password
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_INITDB_ARGS: '--encoding=UTF-8 --no-locale'
+    volumes:
+      - pgsql-data:/var/lib/postgresql
+      - ./pgsql/initdb.d:/docker-entrypoint-initdb.d
+
+secrets:
+   db_password:
+     file: ./.db_password
+
+volumes:
+  pgsql-data:
+
+networks:
+  interconnect:
+    driver: bridge

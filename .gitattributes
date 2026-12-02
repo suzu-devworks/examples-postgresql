@@ -1,0 +1,7 @@
+# .gitattributes
+
+# make sure everyone has the same behavior for all files
+* text=auto
+
+# set explicit behaviors for the file types we care about
+
