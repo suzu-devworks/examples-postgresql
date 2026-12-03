@@ -10,7 +10,14 @@
   ],
   "dictionaryDefinitions": [],
   "dictionaries": [],
-  "words": [],
+  "words": [
+    "BYPASSRLS",
+    "NOBYPASSRLS",
+    "NOLOGIN",
+    "plpgsql",
+    "SETOF",
+    "timestamptz"
+  ],
   "ignoreWords": [],
   "import": []
 }
