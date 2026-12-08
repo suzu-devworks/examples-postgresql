@@ -12,8 +12,11 @@
   "dictionaries": [],
   "words": [
     "BYPASSRLS",
+    "createdb",
+    "ERRCODE",
     "NOBYPASSRLS",
     "NOLOGIN",
+    "pgsql",
     "plpgsql",
     "SETOF",
     "timestamptz"
