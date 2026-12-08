@@ -1,0 +1,26 @@
+{
+  "version": "0.2",
+  "useGitignore": true,
+  "ignorePaths": [
+    "**/.*/**",
+    ".editorconfig",
+    ".git*",
+    "*.lock",
+    "*.sql"
+  ],
+  "dictionaryDefinitions": [],
+  "dictionaries": [],
+  "words": [
+    "ABAC",
+    "Fong",
+    "INCITS",
+    "Permify",
+    "rebac",
+    "supabase",
+    "XACML"
+  ],
+  "ignoreWords": [],
+  "import": [
+    "../../cspell.json"
+  ]
+}
