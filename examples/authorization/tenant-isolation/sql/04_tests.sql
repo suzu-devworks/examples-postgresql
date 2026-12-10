@@ -100,7 +100,7 @@ BEGIN
     -- 10: An invalid tenant UUID must fail with invalid_text_representation.
     BEGIN
         PERFORM set_config('app.tenant_id', 'invalid', true);
-        PERFORM app.current_tenant_id();
+        PERFORM app.get_current_tenant_id();
         RAISE EXCEPTION '10: Invalid UUID unexpectedly succeeded';
     EXCEPTION WHEN invalid_text_representation THEN
         NULL;
@@ -110,12 +110,12 @@ $$;
 ROLLBACK;
 
 -- 11: After ROLLBACK, SET LOCAL tenant context must return to the previous
--- unset state. This check passes only if current_tenant_id() returns NULL.
+-- unset state. This check passes only if get_current_tenant_id() returns NULL.
 BEGIN;
 SET LOCAL ROLE app_runtime;
 DO $$
 BEGIN
-    IF app.current_tenant_id() IS NOT NULL THEN
+    IF app.get_current_tenant_id() IS NOT NULL THEN
         RAISE EXCEPTION '11: Tenant context remained after rollback';
     END IF;
 END;
@@ -129,12 +129,12 @@ SET LOCAL app.tenant_id = '00000000-0000-0000-0000-000000000001';
 COMMIT;
 
 -- 12: After COMMIT, SET LOCAL tenant context must also be cleared. This
--- check passes only if current_tenant_id() returns NULL.
+-- check passes only if get_current_tenant_id() returns NULL.
 BEGIN;
 SET LOCAL ROLE app_runtime;
 DO $$
 BEGIN
-    IF app.current_tenant_id() IS NOT NULL THEN
+    IF app.get_current_tenant_id() IS NOT NULL THEN
         RAISE EXCEPTION '12: Tenant context remained after commit';
     END IF;
 END;

@@ -1,831 +1,641 @@
-# テナント分離とテナント内RBAC
+# テナント分離を前提としたテナント内 RBAC
 
-PostgreSQLの行レベルセキュリティ（RLS）によるテナント分離に、
-ロールベースアクセス制御（RBAC）を組み合わせる方法を検討します。
-このREADMEとSQLは整理中であり、SQL例は旧版から移したものです。
+複数テナントが同じ PostgreSQL データベースを利用する場合に、行レベルセキュリティ
+（Row-Level Security、RLS）でテナントごとのデータを分離する方法を検討します。
 
-## 背景と要件
+このサンプルでは、
+[テナント分離のサンプル](../tenant-isolation/README.md)で構成した環境にロールベースアクセス制御（RBAC）を追加します。
 
-複数のテナントが1つのデータベースを利用し、各テナントには複数のユーザーが所属します。
-各ユーザーはテナント内に割り当てられたロールに応じて操作できますが、
-他テナントのデータは参照・変更できません。
+アプリケーション固有のロールと権限は PostgreSQL のテーブルで管理します。
+ユーザーに割り当てたロールに応じて、現在のテナント内で各テーブルに対して実行できる CRUD を制御するのが目的です。
+PostgreSQL のロールは、共有する DB 用ロールとして `app_owner` と `app_runtime` を使用します。
+ユーザーごとに PostgreSQL のロールは作成しません。
 
-共通のDBロールとコネクションプールを使い、リクエストごとにテナントIDとユーザーIDを渡します。
-ユーザーごとのDBロールは作成しません。この例ではテナント間共有、所有者による例外、
-ReBAC、ユーザー認証およびパスワード管理は扱いません。
+テナント境界は前提となるサンプルが提供します。
+この README ではテナント分離を再定義せず、テナント越境やテナント間共有も扱いません。
 
-テナント分離の基本的な考え方は[テナント分離の検討](../tenant-isolation/README.md)にも記載しています。
+## 基本方針
 
-## 検討した方式と設計の考え方
+RBAC 層には次の機能を求めます。
 
-### テナント境界と操作権限
+- 共有の `app_runtime` 接続ロールを使用する
+- アプリケーション固有のロールと権限を PostgreSQL のテーブルで管理する
+- 1 ユーザーに複数ロールを割り当て、権限を `OR` で合算する
+- `document.read` や `document.update` のように操作単位の権限を定義する
+- テナント固有のテーブルごとに操作別の RLS ポリシーを設定する
+- テナントまたはユーザーのコンテキストが未設定なら権限を持たない
 
-テナント境界はすべての操作に共通する必須条件であり、操作権限はユーザーや操作によって異なります。
-同じPERMISSIVEポリシーに別々に記述するとORで結合され、境界が緩む可能性があります。
-そこで旧SQL例では、テナント境界をRESTRICTIVE、操作権限をPERMISSIVEとして分離しています。
+前提となるテナント分離がテナント境界を強制し、RBAC はその境界内で利用可能な操作だけを絞り込みます。
 
-PostgreSQLでは、少なくとも1つのPERMISSIVE条件と、すべてのRESTRICTIVE条件を満たす必要があります。
-テナント分離だけの例から発展させる場合、テナント内のすべての操作を許可する
-PERMISSIVEポリシーは取り除く必要があります。残すと新しいRBAC条件とORで結合されるためです。
+### 対象範囲
 
-### ロールと権限
+このサンプルが扱う内容は次のとおりです。
 
-ロール名をポリシーに直接書く代わりに、ロールと権限を別々に管理し、権限名で操作を判定します。
-ロールに含める権限の変更は対応表の変更で表現でき、RLSポリシーは操作に必要な権限を表します。
+- サンプルテーブルに対する `SELECT`、`INSERT`、`UPDATE`、`DELETE` の認可
+- アプリケーションロールの割り当てと解除
+- RLS ポリシーとは別に管理する権限データ
+- トランザクション単位で設定する `app.tenant_id` と `app.user_id`
+- RLS ポリシーから呼び出す `SECURITY DEFINER` の権限判定関数
+- `documents.created_by` を所有者として追加権限を付与する設計
 
-| テーブル | 役割 | 範囲 |
+このサンプルでは次の内容を扱いません。
+
+- テナント越境、テナント間共有、テナントの探索
+- ユーザー認証、パスワード管理、ユーザーごとの PostgreSQL ロール
+- ReBAC や ABAC
+- 拒否権限、ロール階層、一時的なロール付与
+- ユーザー、ロール、権限、割り当てを管理する UI や API
+- 列単位の認可
+
+### 前提となるテナント分離
+
+[テナント分離のサンプル](../tenant-isolation/README.md)を前提とします。
+このディレクトリの `01_role.sql` と `02_tenant-isolation-schema.sql` は、
+前提となるロールとスキーマへのシンボリックリンクです。
+`04_seed.sql` には前提のシードと RBAC の追加シードをまとめています。
+別のファイルへコピーして準備する必要はありません。
+
+RBAC サンプルは、次の構成が存在する前提です。
+
+- 共有する `app_owner` と `app_runtime` の PostgreSQL ロール
+- `app` スキーマ
+- `tenants`、`users`、`documents` テーブル
+- `app.get_current_tenant_id()` 関数
+- テナント ID を含む複合キーと外部キー
+- テナント固有テーブルの `RESTRICTIVE` テナントポリシー
+- トランザクション単位の `app.tenant_id` 設定
+
+前提のサンプルでは、テナント分離を単独で確認できるように、
+テナント内ではすべての対象操作を許可する広い `PERMISSIVE` ポリシーを用意しています。
+RBAC を設定するときは、次の広いポリシーを削除または置き換えます。
+
+| テーブル | 前提のサンプルで作成する広いポリシー | RBAC での扱い |
 |---|---|---|
-| `roles` | ロール定義 | 共通 |
-| `permissions` | 権限定義 | 共通 |
-| `role_permissions` | ロールと権限の対応 | 共通 |
-| `users` | ユーザー | テナントごと |
-| `user_roles` | ユーザーへのロール割り当て | テナントごと |
-| `documents` | 認可確認用のデータ | テナントごと |
+| `users` | `SELECT` 用の `users_tenant_access` | `users_select` に置き換える |
+| `documents` | すべての操作を許可する `documents_tenant_access` | 操作ごとのポリシーに置き換える |
 
-旧SQL例では複数ロールの権限をORで合算し、拒否権限は設けません。
-初期データは次のロールを持ちます。
+広い `PERMISSIVE` ポリシーを残してはいけません。
+PostgreSQL は適用対象の `PERMISSIVE` ポリシーを `OR` で結合するため、
+`USING (true)` や `WITH CHECK (true)` が残ると RBAC の制限を迂回できます。
 
-| ロール | ドキュメント権限 |
-|---|---|
-| Reader | `document.read` |
-| Editor | `document.read`、`document.create`、`document.update` |
-| Administrator | 全権限 |
+`RESTRICTIVE` のテナントポリシーは変更しません。
+ここで示す RBAC の設計には、テナント分離側の修正は必要ありません。
 
-`user.role.read`は同一テナントのロール割り当ての参照を許可し、
-`user.role.assign`は他ユーザーへのロール追加・解除を許可します。
-`user.role.read`がなくてもユーザーは自分のロール割り当てを参照できます。
-自分自身の割り当ては変更できません。UPDATEを許可せず、INSERTとDELETEで追加・解除を表現します。
-管理者が他のユーザーにAdministratorを付与することは可能です。
-`users`の行の参照には、自分の行であっても`user.read`が必要です。
+## 検討した方式
 
-DBロールに付与するSQL権限とRLSの行単位の条件は別々に適用されます。
-runtimeには`users`のSELECT、`user_roles`のSELECT・INSERT・DELETE、
-`documents`のSELECT・INSERT・UPDATE・DELETE、共通マスタのSELECTを付与し、
-`tenants`への権限は付与しない構成です。
+| 方式 | メリット | デメリット | 判断 |
+|---|---|---|---|
+| ユーザーごとに PostgreSQL ロールを作る | `GRANT` と PostgreSQL ロールの機能をそのまま使える | ユーザー数に応じてロールと接続管理が増える。コネクションプールと相性が悪い | 採用しない |
+| アプリケーションだけで RBAC を判定する | 業務要件に合わせて柔軟に実装できる | 条件の付け忘れや、管理処理など別の SQL 経路からの操作を DB 側で防げない | 単独では採用しない |
+| RLS ポリシーにロール名を直接記述する | ポリシーだけで判定でき、構成が単純になる | ロールの権限を変更するたびにポリシー変更が必要になる | 採用しない |
+| ロール・権限テーブルを RLS の判定に使う | 共有 DB ロールを維持しながら、権限変更をデータで表現できる。操作ごとの条件を DB 側でも強制できる | 権限データ、判定関数、ポリシーの管理が増える | 今回採用 |
 
-### 権限判定とRLSの再帰
+### ユーザーごとに PostgreSQL ロールを作る
 
-`user_roles`のポリシーから権限判定関数を呼び、その関数が同じテーブルを読む場合、
-呼び出し元の権限で評価するとポリシーが再帰する可能性があります。
-旧SQL例では`app.has_permission()`を`SECURITY DEFINER`にし、テーブル所有者の権限で
-ロール割り当てを参照します。`user_roles`ではRLSを有効にしますが、FORCEは設定しません。
+PostgreSQL のロールと `GRANT` だけでユーザーを管理する方式です。
+標準のロール機能を利用できますが、ユーザー数に応じて DB ロールを増やす必要があります。
 
-この挙動は関数所有者がテーブル所有者であることと、FORCEが無効であることに依存します。
-`SECURITY DEFINER`自体がRLSを自動的に迂回するわけではありません。旧SQL例では
-`search_path`の固定、テーブルのスキーマ修飾、PUBLICからのEXECUTE剥奪を行います。
-所有者権限が強い点を踏まえ、判定専用のNOLOGINロールを使う構成も検討対象です。
-呼び出し元の権限で実行する`SECURITY INVOKER`を使い、関数から見える行や
-ポリシーを工夫して再帰を避ける方法も比較対象になります。
+Web アプリケーションは通常、共通の接続ロールとコネクションプールを使用します。
+ユーザーごとの DB ロールに切り替える設計では接続管理が複雑になるため、このサンプルでは採用しません。
 
-### テナントとユーザーのコンテキスト
+### アプリケーションだけで RBAC を判定する
 
-旧SQL例では、各トランザクション内で`app.tenant_id`と`app.user_id`を`SET LOCAL`で設定します。
-両方を権限判定の条件に使い、一致するロール割り当てがなければ権限なしと判定します。
-`user_roles`の複合外部キーは、割り当てが同一テナントのユーザーを参照することを保証します。
+アプリケーションが認証済みユーザーのロールと権限を取得し、実行前に操作可否を判定する方式です。
+業務要件に合わせた判定を実装しやすい一方、アプリケーションから実行されるすべての SQL 経路に
+同じ判定を組み込む必要があります。
 
-`SET LOCAL`はトランザクション終了時に設定前の値に戻り、プール接続の利用時に役立ちます。
-ただし値の真正性は保証しません。共通DBロールで任意SQLを実行できる場合、別のテナントや
-ユーザーを設定できるため、アプリケーションを信頼する前提です。
-通常の`SET`でセッションに残っていた値は`SET LOCAL`終了後に復元される点にも注意します。
-トランザクション単位のプーリングでは関連するSQLを同じトランザクション内に収める必要があり、
-文単位のプーリングはこの複数文のトランザクション方式には適しません。
-より強い検証方法として署名されたコンテキストや検証済みJWTの利用も検討できますが、
-このSQL例には実装されていません。
+条件の付け忘れや、管理処理など別経路からの SQL 実行を DB 側では防げません。
+アプリケーション側の判定は併用しますが、RBAC の唯一の防御にはしません。
 
-### 所有者による例外
+### RLS ポリシーにロール名を直接記述する
 
-テナント内で、ロールによる許可とは別に「作成者も参照できる」とする方式も考えられます。
-その場合もテナント境界は必須条件とし、権限による許可と所有関係による許可を区別して検討します。
-この例のSQLでは所有者による例外は設けていません。
+`admin` や `editor` などのロール名を RLS ポリシーへ直接記述する方式です。
+ロール数が少なく変更がない場合は単純ですが、ロールに含める権限を変更するたびにポリシーの修正が必要です。
 
-### 複合キーと制約
+同じ操作権限を共有するロールを追加した場合も、各ポリシーへロール名を追加しなければなりません。
+ロールの構成と RLS ポリシーの定義が密接に結び付くため、このサンプルでは採用しません。
 
-旧SQL例では、テナント固有データの主キーや外部キーに`tenant_id`を含めます。
-異なるテナントで同じローカルIDを使用でき、参照整合性をテナント境界に沿わせられます。
-RLSはUNIQUE制約や外部キー制約の検査を隠さないため、エラーからデータの存在を推測される可能性も考慮します。
-複合キーはその一部を減らしますが、エラーや処理時間などのサイドチャネルをすべて防ぐものではありません。
+### ロール・権限テーブルを RLS の判定に使う
 
-## SQL例
+ロール、権限、対応関係、ユーザーへの割り当てをテーブルで管理し、
+RLS ポリシーは操作に必要な権限名を判定する方式です。
+ロールに含める権限は `role_permissions` のデータ変更で表現でき、
+ポリシーは `document.read` などの安定した権限名だけを参照します。
 
-2つの既存SQL例を残しています。いずれも整理・検証中で、同じDBロール名やスキーマを使用するため、
-混ぜて実行せず、それぞれ独立した検証環境で扱います。
+テナント分離は前提サンプルの `RESTRICTIVE` ポリシーが維持し、
+同一テナント内の操作権限を `PERMISSIVE` の RBAC ポリシーが決定します。
 
-### 段階的に設定する例
+実際の操作可否は、次の 3 つをすべて満たすかで決まります。
 
-[sql](./sql/)は、テナント分離を先に設定し、その後RBACポリシーを追加する構成です。
+```text
+SQL コマンドに対する DB 権限
+AND RESTRICTIVE RLS ポリシーによるテナント境界
+AND 対象コマンドに対応する PERMISSIVE RBAC ポリシー
+```
 
-| 順序 | SQL | 内容 |
+DB 権限と RLS ポリシーは、それぞれ別の役割を持ちます。
+
+- `GRANT` は、`app_runtime` がテーブルに対して SQL コマンドを実行できるかを決めます。
+- テナントポリシーは、どのテナントの行を操作対象にできるかを決めます。
+- RBAC ポリシーは、そのテナント内のどの操作を現在のユーザーに許可するかを決めます。
+
+RBAC の権限があっても SQL コマンドの権限は自動的に付与されません。
+また、SQL 権限があっても RLS を迂回できません。
+
+## データモデルとキー
+
+ここで扱うロールは、PostgreSQL のロールではなくアプリケーション固有のデータです。
+
+```mermaid
+erDiagram
+    users ||--o{ user_roles : "is assigned"
+    roles ||--o{ user_roles : "is granted"
+    roles ||--o{ role_permissions : "contains"
+    permissions ||--o{ role_permissions : "belongs to"
+
+    roles {
+        uuid id PK
+        text name UK
+    }
+
+    permissions {
+        uuid id PK
+        text name UK
+    }
+
+    role_permissions {
+        uuid role_id PK, FK
+        uuid permission_id PK, FK
+    }
+
+    user_roles {
+        uuid tenant_id PK, FK
+        uuid user_id PK, FK
+        uuid role_id PK, FK
+    }
+```
+
+| テーブル | 範囲 | 用途 |
 |---|---|---|
-| 1〜5 | `01_roles_and_schema.sql`〜`05_tenant_seed.sql` | ロール、テナント分離、テストデータ |
-| 6〜9 | `06_rbac_tables.sql`〜`09_rbac_seed.sql` | RBACのテーブル、権限、ポリシー、テストデータ |
-| 確認 | `10_tenant_tests.sql`、`11_rbac_tests.sql` | テナント分離とRBACのテスト例 |
-| 性能 | `12_performance.sql` | 権限判定と実行計画の確認例 |
+| `roles` | 共通 | アプリケーションロールを定義する |
+| `permissions` | 共通 | 安定した権限名を定義する |
+| `role_permissions` | 共通 | ロールと権限を対応付ける |
+| `user_roles` | テナント固有 | ユーザーにロールを割り当てる |
 
-`10_tenant_tests.sql`は`01`〜`05`の後、`06`〜`09`を適用する前に実行します。
-`11_rbac_tests.sql`と`12_performance.sql`は`09`までの適用後に実行します。
+1 ユーザーに複数のロールを割り当てられます。
+いずれかのロールに対象の権限が含まれていれば、その権限を持つものとします。
+拒否権限は設けないため、権限は追加される方向だけで合算します。
 
-### テナント分離とRBACをまとめて設定する例
+### 権限名
 
-[sql/combined](./sql/combined/)は、テナント分離とRBACをまとめて設定する別の構成です。
-`01_roles_and_schema.sql`から`05_seed.sql`まで番号順にセットアップし、
-`06_runtime_tests.sql`で操作を、`07_performance.sql`で実行計画を確認します。
-性能確認では`EXISTS`と`COUNT(*) > 0`の比較例も含みます。
+ポリシーはロール名ではなく、安定した権限名を参照します。
+これにより、`role_permissions` を変更すれば RLS ポリシーを書き換えずにロールの権限内容を変更できます。
 
-両方のSQL例では、`app_owner`はNOLOGINの所有者、`app_runtime`はアプリケーション用のLOGINロールです。
-パスワードはSQLに含まないため、必要な場合は管理者接続で`\password app_runtime`などを使って設定します。
-セットアップやシードは管理者権限で行い、テストはruntimeの権限で実行します。
+このサンプルでは対象テーブルが少ないため、`document.read` のように
+ドメイン名とテーブル操作を組み合わせた権限名にしています。
+これは RBAC の仕組みを確認するための単純な粒度です。
+実際のアプリケーションでは、データベースのテーブル構造ではなく、
+業務上のドメイン境界、ユースケース、またはユーザーが実行する操作を基準に権限を設計します。
 
-初回構築用のSQLであり、再実行可能なマイグレーションではありません。
-ロールはクラスタ全体で共有され、既存ロールの設定はスクリプトが期待する属性と異なる可能性があります。
-他の例と同じDBや既存環境に重ねず、内容を確認したうえで専用の検証環境で実行してください。
-エラーを意図するテストはブロックごとに実行します。
+たとえば、文書ドメインの中で公開・承認・共有・アーカイブなどの責務が異なる場合は、
+`document.publish` や `document.approve` のような権限名を検討します。
+内部テーブルを正規化・分割しても同じ業務操作の権限名を維持でき、
+複数テーブルをまたぐ操作では権限を個別の SQL コマンドではなくユースケース単位で定義できます。
+一方、権限を細かくしすぎるとロール割り当てとポリシーの管理が複雑になるため、
+認可判断が必要な実際の境界に合わせます。
 
-## 確認したい動作
-
-次はSQL例に基づく期待結果と追加の確認観点であり、この整理時点での新たな実行結果ではありません。
-すべての観点が既存テストSQLに含まれているわけではありません。
-
-### テストデータとドキュメント操作
-
-両例ではTenant AのAlice（Administrator）、Bob（Reader）、Carol（ReaderとEditor）、
-Tenant BのDave（Administrator）を使います。各ユーザーの操作は自分のテナントに限られます。
-
-| 操作 | Alice | Bob | Carol | Dave |
-|---|---|---|---|---|
-| SELECT | 許可 | 許可 | 許可 | 許可 |
-| INSERT | 許可 | 拒否 | 許可 | 許可 |
-| UPDATE | 許可 | 拒否 | 許可 | 許可 |
-| DELETE | 許可 | 拒否 | 拒否 | 許可 |
-
-### テナント境界と制約
-
-| 操作 | 期待結果 |
+| 権限 | 許可する操作 |
 |---|---|
-| 他テナントの行をSELECT、UPDATE、DELETE | 見えない、または対象0件 |
-| 他テナントの行のINSERT、テナントIDを変更するUPDATE | RLS違反 |
-| 別テナントにしか存在しないユーザーを作成者に指定 | 複合外部キー違反 |
-| 異なるテナントで同じローカルIDやユーザー名を使用 | 登録可能 |
-| 同じテナントでユーザー名を重複 | UNIQUE違反 |
-| 別テナントのロール割り当てを参照・変更 | 許可されない |
+| `document.read` | `documents` の `SELECT` |
+| `document.create` | `documents` の `INSERT` |
+| `document.update` | `documents` の `UPDATE` |
+| `document.delete` | `documents` の `DELETE` |
+| `user.read` | `users` の `SELECT` |
+| `user.role.read` | 現在のテナント内にあるすべてのロール割り当ての参照 |
+| `user.role.assign` | 他ユーザーへのロールの追加と解除 |
 
-### ロール割り当て
-
-| 操作 | 期待結果 |
-|---|---|
-| AliceがBobにEditorやAdministratorを付与、またはEditorを解除 | 許可 |
-| Aliceが自分にロールを追加・解除 | INSERTはRLS違反、DELETEは0件 |
-| Bobが他のユーザーのロールを追加・解除 | INSERTはRLS違反、DELETEは0件 |
-| Bobがロール割り当てを参照 | 自分の割り当てだけが見える |
-| AliceがTenant Aのロール割り当てを参照 | Tenant Aの割り当てが見える |
-
-### コンテキストと権限判定
-
-| 操作 | 期待結果 |
-|---|---|
-| テナントID未設定 | テナントの行を取得できない |
-| ユーザーID未設定、またはロール割り当てのない組み合わせ | 権限判定はfalse |
-| 不正なUUIDを設定 | UUID変換エラー |
-| COMMIT / ROLLBACK後のコンテキスト | `SET LOCAL`前の状態に戻る |
-| 明示的なトランザクション外で`SET LOCAL` | 後続のSQL文には設定が残らない |
-| 同じ接続を別ユーザーで再利用 | 前のリクエストのコンテキストを引き継がない |
-| 未定義の権限名を判定 | false |
-| RLSから権限判定を呼び出す | 再帰エラーなし |
-| runtimeから許可のない`users`の更新や、所有権・関数定義の変更 | SQL権限エラー |
-
-成功・対象0件・エラーを区別し、エラーのSQLSTATEも確認します。実際のUPDATEや`RETURNING`に
-必要なSELECTポリシーはSQLの形によって異なります。DBの詳細エラーはそのまま外部APIに返さないでください。
-
-性能はデータ量や実行計画に依存します。`EXISTS`は存在確認を表現しますが、常に最速とは限りません。
-別の方式として、権限のあるテナントIDの集合を返して`IN`で照合する方法や、JOINによる判定も比較対象です。
-関数が必ず1回だけ評価されると仮定せず、インデックスやInitPlanの有無を
-`EXPLAIN (ANALYZE, BUFFERS)`で確認します。`EXPLAIN ANALYZE`はSQLを実行するため、
-更新系の確認はトランザクション内で行い、必要に応じてROLLBACKします。
-特に`user_roles(tenant_id, user_id, role_id)`、`role_permissions(role_id, permission_id)`、
-`permissions(name)`の利用状況や、逆引きインデックスの必要性を実際の負荷で比較します。
-
-## 未決事項
-
-- テナントとユーザーの所属をDB側でも事前に検証するか。
-- 権限判定関数の所有者をテーブル所有者から分離するか。
-- 所有者の構成を変更し、`user_roles`にもFORCE RLSを適用できるか。
-- `user.read`を持たないユーザーに自分の`users`行の参照を許可するか。
-- ユーザーや共通ロール・権限マスタを管理する経路をどう設計するか。
-- `documents.updated_at`をトリガーで更新するか。
-- 実際に使用するUPDATEや`RETURNING`で必要なSELECT権限・ポリシーは何か。
-- 実際のアクセスパターンに必要なインデックスと、権限判定の方式をどう選ぶか。
-- SQLの自動テスト方法と対象とするPostgreSQLのバージョンをどう定めるか。
-
-## テナント分離とRBACをまとめて設定する例の検討記録
-
-以下は整理前の検討記録です。テスト表は期待結果であり、すべてが実行済みという意味ではありません。
-SQLファイルは`sql/combined/`にあります。テスト表のT-02は、同じIDがテナントAにも存在する場合、
-IDだけで検索するとAの行が返るため、BのテナントIDも指定して確認する必要があります。
-
-### マルチテナント分離とテナント内RBAC
-
-#### このサンプルについて
-
-複数テナントが同じ PostgreSQL データベースを利用する構成で、次の2階層のアクセス制御を実装・検証します。
-
-1. **テナント分離**: `tenant_id` によって、他テナントのデータを参照・変更できないようにする
-2. **テナント内RBAC**: ユーザーに割り当てられたロールと権限によって、テナント内で実行できる操作を制御する
-
-このサンプルでは、テナント間のデータ共有、所有者間の関係に基づくReBAC、ABAC、ユーザー認証そのもの、パスワード管理は扱いません。
-
-アプリケーションは共通の `app_runtime` ロールで接続し、トランザクションごとに `app.tenant_id` と `app.user_id` を設定します。ユーザーごとの PostgreSQL ロールは作成しません。
-
-#### 設計の全体像
-
-##### アクセス制御の2階層
-
-テナント境界とユーザー権限は別の責務として扱います。
-
-- `tenant_id`: どのテナントの行を扱えるか
-- `user_id`: そのテナント内で何の操作を許可されているか
-
-テナント境界はRLSのRESTRICTIVEポリシーで強制し、操作権限はPERMISSIVEポリシーで表現します。これにより、権限ポリシーを追加してもテナント境界をOR条件で迂回しない構成にします。
-
-##### ロールと権限
-
-ロールは全テナント共通のマスタです。ユーザーへのロール割り当てはテナント固有データとして `user_roles` に保存します。
-
-- 1ユーザーに複数ロールを割り当て可能
-- 複数ロールの権限はOR（許可権限の合算）
-- Deny権限は設けない
-- 一般ユーザーは自分のロール割り当てを参照できる
-- `user.role.read` を持つユーザーは同一テナント内の全ユーザーの割り当てを参照できる
-- `user.role.assign` を持つユーザーは、自分以外のユーザーにロールを追加・解除できる
-- 自分自身のロール割り当ては変更できない
-
-初期ロールは次のとおりです。
+シードデータでは、次のアプリケーションロールを定義します。
 
 | ロール | 権限 |
 |---|---|
-| Reader | `document.read` |
-| Editor | `document.read`, `document.create`, `document.update` |
-| Administrator | 全権限 |
+| `reader` | `document.read` |
+| `editor` | `document.read`、`document.create`、`document.update` |
+| `admin` | サンプルの全権限 |
 
-権限名の一覧は `sql/combined/05_seed.sql` を参照してください。
+自分のロール割り当てを参照する場合は `user.role.read` を必要としません。
+`user.role.assign` は他ユーザーの割り当てだけを変更でき、実行ユーザー自身の割り当ては変更できません。
+したがって、`admin` は他ユーザーに `admin` を付与できますが、
+自身のロール割り当てはこのポリシーから変更できません。
 
-#### 検討した項目と設計判断
+## RLS ポリシー
 
-ここでは、実装結果だけでなく、設計時に検討した問題と判断を記録します。別のシステムにそのまま適用できる一般解ではなく、このサンプルの前提に基づく判断です。
+### テーブル単位の CRUD 制御
 
-##### 1. テナント分離とRBACを分ける
+このサンプルでは、PostgreSQL の DB 権限と RLS ポリシーを組み合わせて CRUD を制御します。
 
-**問題**: テナント内の操作権限と、他テナントへのアクセス禁止を同じ条件にまとめると、権限追加時にテナント境界を誤って緩める可能性があります。
+| テーブル | `SELECT` | `INSERT` | `UPDATE` | `DELETE` |
+|---|---|---|---|---|
+| `tenants` | `app_runtime` に権限なし | なし | なし | なし |
+| `users` | `user.read` | なし | なし | なし |
+| `documents` | `document.read`、または所有者 | `document.create`、または所有者 | `document.update`、または所有者 | `document.delete`、または所有者 |
+| `roles` | SQL の `SELECT` 権限 | なし | なし | なし |
+| `permissions` | SQL の `SELECT` 権限 | なし | なし | なし |
+| `role_permissions` | SQL の `SELECT` 権限 | なし | なし | なし |
+| `user_roles` | 自分の割り当て、または `user.role.read` | `user.role.assign` かつ他ユーザー | なし | `user.role.assign` かつ他ユーザー |
 
-**考え方**: テナント境界はすべての操作に共通する必須条件、RBACは操作ごとに異なる許可条件です。
+各操作に対応するポリシーは次のとおりです。
 
-**判断**: `tenant_id` による境界をRESTRICTIVEポリシー、RBACをPERMISSIVEポリシーとして分離します。PostgreSQLではPERMISSIVEポリシー同士はOR、RESTRICTIVEポリシーはANDとして評価されます。したがって、テナント条件を別のPERMISSIVEポリシーにしてはいけません。
-
-##### 2. 複合主キーと制約による情報漏洩
-
-**問題**: RLSで行を隠しても、UNIQUE制約や外部キー制約の検査はRLSの行可視性とは独立して動作します。単独のIDをグローバル一意にした場合、制約違反の違いから他テナントの値の存在を推測される余地があります。
-
-**選択肢**: グローバル一意IDを維持する方法と、テナントIDを含む複合キーにする方法があります。
-
-**判断**: このサンプルでは `users` と `documents` の主キーを `(tenant_id, id)` とします。テナント固有データへの外部キーにも `tenant_id` を含めます。これにより、別テナントで同じUUIDを使用でき、参照整合性もテナント境界に沿います。
-
-**注意点**: 複合キーは制約由来の推測可能性を減らすもので、エラー内容・処理時間などのサイドチャネルを完全に解消するものではありません。DBエラーの詳細をそのまま外部APIに返さないことも必要です。
-
-##### 3. PERMISSIVEとRESTRICTIVEの使い分け
-
-**問題**: PostgreSQLの複数ポリシーは単純にすべてANDで結合されるわけではありません。
-
-**整理方法**:
-
-- PERMISSIVE: どれか1つを満たせば許可（OR）
-- RESTRICTIVE: すべてを満たす必要がある（AND）
-- 実効条件: 少なくとも1つのPERMISSIVE条件を満たし、かつすべてのRESTRICTIVE条件を満たす
-
-**判断**: テナント分離をRESTRICTIVE、SELECT/INSERT/UPDATE/DELETEのRBACをPERMISSIVEにします。操作ごとの許可条件を追加しても、テナント境界は必ず残ります。
-
-##### 4. `SECURITY DEFINER` とRLS再帰
-
-**問題**: `user_roles` のSELECTポリシーが権限判定関数を呼び、その権限判定関数が `user_roles` を読むと、通常の呼び出し権限ではRLSポリシーが再評価され、再帰的なポリシー評価になる可能性があります。
-
-**選択肢**:
-
-- SECURITY INVOKERのまま、関数から見える行とポリシー構造を工夫する
-- SECURITY DEFINERで、関数所有者の権限により権限判定を実行する
-
-**判断**: 初期サンプルでは `app.has_permission()` をSECURITY DEFINERにします。関数所有者はNOLOGINの `app_owner` とし、`search_path` を固定し、関数内でスキーマ修飾します。PUBLICからのEXECUTEも剥奪します。
-
-この方式では、`user_roles` はRLSをENABLEにしますがFORCEは設定しません。テーブル所有者である `app_owner` がSECURITY DEFINER関数内で参照するときにRLSを迂回できるようにするためです。
-通常接続の `app_runtime` は所有者ではなく、BYPASSRLSも持たないため、直接RLSを迂回できません。
-
-**注意点**: `app_owner` はテーブル所有者なので強い権限を持ちます。より厳密な分離が必要なら、権限判定専用のNOLOGINロールに関数所有権を分ける設計も比較対象になります。SECURITY DEFINERを使うだけで自動的に安全になるわけではありません。
-
-##### 5. `SET LOCAL` とコネクションプール
-
-**問題**: プールされた接続でセッション変数を通常の `SET` にすると、前のリクエストの値が次のリクエストに残る危険があります。
-
-**判断**: 各トランザクションの開始後に `SET LOCAL app.tenant_id` と `SET LOCAL app.user_id` を設定し、DB操作を同じトランザクション内で完結させます。COMMIT/ROLLBACKで値は元に戻ります。
-
-**注意点**: `SET LOCAL` は値の有効期間を制御するだけで、設定値の真正性を保証しません。`app_runtime` が任意のGUCを設定できるため、アプリケーションサーバーを信頼境界とする設計です。SQLインジェクションなどで任意SQLを実行されると、別ユーザー・別テナントへのなりすましが可能です。RLSだけでこの問題を解決することはできません。
-
-##### 6. `EXISTS` による権限判定
-
-**問題**: 権限の有無を確認する処理で、JOINして件数を数えるか、存在確認を行うかを検討しました。
-
-**判断**: `app.has_permission()` は `EXISTS` を使います。存在確認という目的に直接対応し、条件に一致する行が見つかれば探索を終了できる可能性があります。
-
-**注意点**: `EXISTS` が常に高速とは限りません。データ量、統計情報、インデックス、実行計画によって変わるため、`EXPLAIN (ANALYZE, BUFFERS)` で確認します。SECURITY DEFINER関数の呼び出し回数やInitPlan化の有無も確認対象です。
-
-##### 7. ロール割り当てをINSERT/DELETEに限定
-
-**問題**: ロール割り当てをUPDATE可能にすると、割り当て先ユーザーやロールを変更する操作まで考慮する必要があります。また、自分自身の権限を変更できると自己権限昇格につながります。
-
-**判断**: 割り当ての追加はINSERT、解除はDELETEで表現し、UPDATE権限・ポリシーは設けません。`user.role.assign` を持つユーザーでも、自分自身の割り当ては変更できません。管理者が他ユーザーにAdministratorを付与することは許可します。
-
-##### 8. DB権限とRLSの役割
-
-**考え方**: GRANT/REVOKEはテーブル・操作単位の権限、RLSは行単位のアクセス制御です。RLSポリシーが許可していても、SQL権限がなければ操作できません。逆に、GRANTがあってもRLS条件を満たさなければ対象行を操作できません。
-
-**判断**: `app_runtime` には必要最小限のテーブル権限を付与します。`users` はSELECTのみ、`user_roles` はSELECT/INSERT/DELETE、`documents` はSELECT/INSERT/UPDATE/DELETE、共通マスタはSELECTのみです。
-
-##### 9. ユーザーとテナントの整合性
-
-`tenant_id` と `user_id` は別々のGUCとして保持します。`user_roles` の複合外部キーでユーザーとテナントの整合性を保証し、権限判定時にも両方の値を条件に使います。初期サンプルでは、両GUCの組み合わせを別関数で事前検証する仕組みまでは追加しません。GUCを正しく設定する責任はアプリケーション側にあります。
-
-#### テーブル構成
-
-| テーブル | 用途 | テナント固有 |
-|---|---|---|
-| `tenants` | テナント | いいえ |
-| `users` | ユーザー | はい |
-| `roles` | ロールマスタ | いいえ |
-| `permissions` | 権限マスタ | いいえ |
-| `role_permissions` | ロールと権限の対応 | いいえ |
-| `user_roles` | ユーザーへのロール割り当て | はい |
-| `documents` | RLS/RBAC検証用データ | はい |
-
-テナント固有テーブルの主キー・外部キーには、必要に応じて `tenant_id` を含めます。
-
-#### DBロールと関数
-
-- `app_owner`: NOLOGIN。スキーマ・テーブル所有者および権限判定関数所有者
-- `app_runtime`: アプリケーション接続用。LOGIN、NOBYPASSRLS、テーブル所有者ではない
-
-`app.current_tenant_id()` と `app.current_user_id()` はトランザクションのGUCをUUIDとして読み取ります。
-未設定の場合はNULLを返します。`app.has_permission(text)` は現在のテナント・ユーザーに割り当てられたロールをたどり、権限の存在を判定します。
-
-#### セットアップ
-
-対象は PostgreSQL 13 以降です（`gen_random_uuid()` を利用）。本サンプルは初回構築用です。ロール・スキーマ・テーブルが既に存在するDBへの再実行用マイグレーションではありません。
-
-以下は管理者権限を持つセットアップ接続で実行します。
-
-1. `sql/combined/01_roles_and_schema.sql`
-2. `sql/combined/02_tables.sql`
-3. `sql/combined/03_privileges.sql`
-4. `sql/combined/04_functions_and_policies.sql`
-5. `sql/combined/05_seed.sql`
-
-`app_runtime` のパスワードはSQLファイルに記載せず、管理者接続から `\password app_runtime` などで設定してください。`app_owner` はNOLOGINです。
-
-#### テストと期待結果
-
-##### テストデータ
-
-`sql/combined/05_seed.sql` は次のデータを作成します。
-
-| テナント | ユーザー | ロール |
-|---|---|---|
-| Tenant A | Alice | Administrator |
-| Tenant A | Bob | Reader |
-| Tenant A | Carol | Reader + Editor |
-| Tenant B | Dave | Administrator |
-
-Tenant AにはAlice/Bobが作成したドキュメント、Tenant BにはDaveが作成したドキュメントを用意します。テナントをまたいで同じUUIDを使えることを確認できるよう、サンプルIDは固定値です。
-
-##### 期待する操作権限
-
-| 操作 | Alice (Admin) | Bob (Reader) | Carol (Reader+Editor) | Dave (Admin) |
-|---|---:|---:|---:|---:|
-| SELECT | 許可 | 許可 | 許可 | 許可 |
-| INSERT | 許可 | 拒否 | 許可 | 許可 |
-| UPDATE | 許可 | 拒否 | 許可 | 許可 |
-| DELETE | 許可 | 拒否 | 拒否 | 許可 |
-
-Daveの結果はTenant B内に限ります。Alice/Bob/CarolはTenant A内に限ります。
-
-##### テナント分離テスト
-
-| テスト | 操作 | 期待結果 |
-|---|---|---|
-| T-01 | Tenant AでTenant AのdocumentsをSELECT | Tenant Aの行だけ取得 |
-| T-02 | Tenant AでTenant BのIDを指定してSELECT | 0件 |
-| T-03 | Tenant AでTenant BのIDを指定してUPDATE | 0件 |
-| T-04 | Tenant AでTenant BのIDを指定してDELETE | 0件 |
-| T-05 | Tenant AのGUCでTenant Bのtenant_idを指定してINSERT | RLS違反 |
-| T-06 | UPDATEでtenant_idをTenant Bに変更 | RLS違反 |
-| T-07 | Tenant Aのdocumentのcreated_byにTenant Bのuser_idを指定 | 複合FK違反 |
-| T-08 | Tenant AとTenant Bで同じローカルUUIDを使用 | 両方登録可能 |
-| T-09 | Tenant AからTenant Bのuser_rolesを参照 | 0件 |
-
-##### RBACテスト
-
-| テスト | 操作 | 期待結果 |
-|---|---|---|
-| R-01 | ReaderがSELECT | 許可 |
-| R-02 | ReaderがINSERT | 拒否（RLS違反） |
-| R-03 | ReaderがUPDATE | 対象行が不可視となり0件、またはSELECT権限等の条件に応じた拒否 |
-| R-04 | ReaderがDELETE | 対象行が不可視となり0件 |
-| R-05 | EditorがSELECT/INSERT/UPDATE | 許可 |
-| R-06 | EditorがDELETE | 拒否 |
-| R-07 | Administratorが全操作 | 許可 |
-| R-08 | Reader + EditorでINSERT/UPDATE | 許可 |
-| R-09 | Reader + EditorでDELETE | 拒否 |
-
-##### ロール割り当てテスト
-
-| テスト | 操作 | 期待結果 |
-|---|---|---|
-| A-01 | AliceがBobにEditorを付与 | 許可 |
-| A-02 | AliceがBobからEditorを解除 | 許可 |
-| A-03 | AliceがBobにAdministratorを付与 | 許可 |
-| A-04 | Aliceが自分にロールを追加 | RLS違反 |
-| A-05 | Aliceが自分のロールを解除 | 0件 |
-| A-06 | Bobが他ユーザーのロールを変更 | INSERTはRLS違反、DELETEは0件 |
-| A-07 | Bobが自分のロール割り当てを参照 | 自分の割り当てを取得 |
-| A-08 | Bobが他ユーザーのロール割り当てを参照 | 0件 |
-| A-09 | AliceがTenant A全員の割り当てを参照 | Tenant Aの全割り当てを取得 |
-| A-10 | AliceがTenant Bの割り当てを参照 | 0件 |
-
-##### セッション変数・プールテスト
-
-| テスト | 操作 | 期待結果 |
-|---|---|---|
-| S-01 | 正しいtenant_id/user_idをSET LOCALしてSELECT | 対象ユーザーの権限で動作 |
-| S-02 | tenant_id未設定 | テナント行を取得できない |
-| S-03 | user_id未設定 | RBAC権限なし |
-| S-04 | tenant_idとuser_idの組み合わせが不整合 | 権限判定はfalse。tenant_idのテナント内で権限を持たない |
-| S-05 | COMMIT後にGUCを確認 | SET LOCAL前の状態に戻る |
-| S-06 | ROLLBACK後にGUCを確認 | SET LOCAL前の状態に戻る |
-| S-07 | 同じプール接続を別ユーザーで再利用 | 前リクエストのGUCが残らない |
-| S-08 | トランザクション外でSET LOCAL | そのSQL文のトランザクション終了後に残らない |
-| S-09 | 不正なUUID文字列を設定 | UUID castエラー |
-
-##### 制約・エラー・関数テスト
-
-| テスト | 操作 | 期待結果 |
-|---|---|---|
-| C-01 | 同一テナント内でusername重複 | UNIQUE違反 |
-| C-02 | 別テナントで同じusername | 登録可能 |
-| C-03 | 存在しない同一テナントuserをcreated_byに指定 | FK違反 |
-| C-04 | `has_permission('document.read')` | Reader以上でtrue |
-| C-05 | `has_permission('document.delete')` | Administratorのみtrue |
-| C-06 | 未定義の権限名 | false |
-| C-07 | RLSからhas_permissionを呼ぶ | 再帰エラーなし |
-| C-08 | app_runtimeから関数実行 | 許可 |
-| C-09 | app_runtimeから関数定義・テーブル所有権を変更 | 拒否 |
-| C-10 | runtimeで許可されていないusers DMLを実行 | SQL権限エラー |
-
-##### UPDATE/DELETEの確認上の注意
-
-RLSでは、既存行に対する `USING` 条件を満たさない場合、UPDATE/DELETEの対象行が見えず、0件になることがあります。一方、INSERTやUPDATE後の行に対する `WITH CHECK` 違反はエラーになります。
-またUPDATE文や `RETURNING` の形によってSELECT権限・SELECTポリシーも関係します。実際のSQLと結果を `sql/combined/06_runtime_tests.sql` で確認してください。
-
-テストでは成功・0件・エラーを区別し、エラー時はSQLSTATEも記録します。アプリケーションはDBの詳細エラーをそのまま外部に返さないでください。
-
-#### 性能検証
-
-`sql/combined/07_performance.sql` では、同じ権限判定を `EXISTS` と件数集計型で比較するためのSQLと、RLS適用時の実行計画確認例を示します。
-
-確認する点:
-
-- `user_roles` の主キー `(tenant_id, user_id, role_id)` が権限判定に使われるか
-- `role_permissions` の主キー `(role_id, permission_id)` が使われるか
-- `permissions(name)` のUNIQUEインデックスが使われるか
-- 逆引き用インデックスが実際の検索で必要か
-- `has_permission()` の実行回数、実行計画、InitPlanの有無
-- RLSあり/なし、データ量を変えた場合の差
-
-`EXISTS` は存在確認に適した書き方ですが、常に他方式より速いとは限りません。実データ量と実行計画で判断してください。`EXPLAIN ANALYZE` はクエリを実行するため、更新系を試す場合はトランザクション内でROLLBACKしてください。
-
-#### SQLファイル一覧と実行順
-
-| ファイル | 内容 |
+| ポリシー | 動作 |
 |---|---|
-| `01_roles_and_schema.sql` | DBロールとスキーマ |
-| `02_tables.sql` | テーブル・制約・インデックス |
-| `03_privileges.sql` | テーブル所有者とruntime権限 |
-| `04_functions_and_policies.sql` | GUC関数、権限判定関数、RLS |
-| `05_seed.sql` | テストデータ |
-| `06_runtime_tests.sql` | runtimeとして実行するテスト例 |
-| `07_performance.sql` | 性能比較・EXPLAIN例 |
+| `documents_select` | `USING` で `app.has_permission('document.read')` を確認する |
+| `documents_insert` | `WITH CHECK` で `app.has_permission('document.create')` を確認する |
+| `documents_update` | `USING` と `WITH CHECK` の両方で `document.update` を確認する |
+| `documents_delete` | `USING` で `document.delete` を確認する |
+| `documents_owner_access` | `created_by` が現在のユーザーと一致する行のすべての操作を許可する |
+| `users_select` | `USING` で `user.read` を確認する |
+| `user_roles_select` | 自分の割り当て、または `user.role.read` を許可する |
+| `user_roles_insert` | `user.role.assign` があり、対象が他ユーザーなら許可する |
+| `user_roles_delete` | `user.role.assign` があり、対象が他ユーザーなら許可する |
 
-`06_runtime_tests.sql` と `07_performance.sql` は、セットアップ後に `app_runtime` として実行します。テストの一部は意図的にエラーを起こすため、ブロックごとに実行してください。
+`documents` の CRUD ポリシーは次のとおりです。
+前提の `RESTRICTIVE` テナントポリシーは残し、テナント内のすべてを許可する
+`documents_tenant_access` だけを削除して RBAC の `PERMISSIVE` ポリシーへ置き換えます。
 
-#### このサンプルの限界
+```sql
+DROP POLICY documents_tenant_access ON app.documents;
 
-- アプリケーションが設定するGUCの真正性はDBで検証していません。
-- usersの作成・更新・削除、ロール/権限マスタの管理UIは対象外です。
-- `app_owner` はNOLOGINですが強い所有者権限を持ちます。
-- 制約エラーや処理時間からのサイドチャネルを完全には防ぎません。
-- 実行計画・性能はデータ量、PostgreSQLバージョン、統計情報、環境に依存します。
-- SQLファイルは初回構築向けで、マイグレーションツールによる変更管理は対象外です。
+CREATE POLICY documents_select
+ON app.documents
+AS PERMISSIVE
+FOR SELECT
+TO app_runtime
+USING (app.has_permission('document.read'));
 
-## テナント分離から段階的に設定する例の検討記録
+CREATE POLICY documents_insert
+ON app.documents
+AS PERMISSIVE
+FOR INSERT
+TO app_runtime
+WITH CHECK (app.has_permission('document.create'));
 
-以下は段階的に設定するSQL例に対応する、整理前の検討記録の日本語訳です。
-テストは期待される動作であり、今回の整理で新たに実行した結果ではありません。
-「ユーザーは1つのテナントに所属する」という前提は記録当時のものです。
-SQL上のユーザーは`(tenant_id, id)`で識別され、異なるテナントで同じIDを使用できます。
+CREATE POLICY documents_update
+ON app.documents
+AS PERMISSIVE
+FOR UPDATE
+TO app_runtime
+USING (app.has_permission('document.update'))
+WITH CHECK (app.has_permission('document.update'));
 
-### PostgreSQLのRLSによるテナント分離とRBAC
+CREATE POLICY documents_delete
+ON app.documents
+AS PERMISSIVE
+FOR DELETE
+TO app_runtime
+USING (app.has_permission('document.delete'));
 
-このサンプルは、PostgreSQLにおける2階層のアクセス制御を示します。
-
-1. **テナント分離**: テナントは自分の行だけにアクセスできる。
-2. **RBAC**: テナント境界の内側で、ロールと権限により操作をさらに制限する。
-
-2つの段階は意図的に分けています。テナント分離は単独でも利用できます。
-RBACの段階では、テナント内の広いアクセス許可を操作ごとの権限ポリシーに置き換えます。
-
-#### 対象範囲と前提
-
-- 複数のテナントが1つのPostgreSQLデータベースを共有する。
-- このサンプルでは、ユーザーは1つのテナントに所属する。
-- アプリケーションは共通の非所有者DBロール`app_runtime`で接続し、通常はコネクションプールを使う。
-- トランザクション内で、アプリケーションは`app.tenant_id`を、
-  RBACの段階ではさらに`app.user_id`を`SET LOCAL`で設定する。
-- runtimeロールはテーブル所有者でもスーパーユーザーでもなく、`BYPASSRLS`を持たない。
-- テナント間でデータを共有しない。他テナントのデータの参照・挿入・更新・削除は許可しない。
-- テナント分離とユーザー認可は別の責務とする。`tenant_id`が最初の境界、RBACが2つ目の境界を定める。
-- これは学習用のサンプルであり、完全な本番用のID管理やアプリケーションフレームワークではない。
-
-PostgreSQL 13以降を前提とします。これらのバージョンでは`gen_random_uuid()`を標準で利用できます。
-
-#### 設計の全体像
-
-##### テナント分離
-
-テナント固有のテーブルに`tenant_id`を持たせ、RLSポリシーで各操作を現在のテナントに制限します。
-後からPERMISSIVEポリシーを追加してもテナント境界が広がらないよう、テナント条件を
-**RESTRICTIVE**ポリシーにしています。
-
-テナント分離の段階では、テナント内の全操作を許可するPERMISSIVEポリシーも作成し、
-第1層を単独で確認できるようにします。RBACの段階ではその広いポリシーを削除し、
-操作ごとの権限ポリシーに置き換えます。
-
-##### テナント内のRBAC
-
-| テーブル | 範囲 | 役割 |
-|---|---|---|
-| `roles` | 共通 | ロール定義 |
-| `permissions` | 共通 | 権限定義 |
-| `role_permissions` | 共通 | 各ロールに含まれる権限 |
-| `user_roles` | テナント固有 | ユーザーへのロール割り当て |
-| `users` | テナント固有 | ユーザー情報 |
-| `documents` | テナント固有 | 業務データの例 |
-
-ロールと権限は共通のマスタデータです。runtimeからは読み取り専用とし、変更は別の管理経路で行います。
-
-`user_roles`にも`tenant_id`を含めます。意図的な冗長性ですが、
-テナント単位のRLSを分かりやすく設定でき、複合外部キーで同一テナントのユーザーを
-参照することも保証できます。
-
-1人のユーザーには複数ロールを割り当てられます。権限はORで合算し、
-割り当てられたロールのいずれかが権限を持てば十分です。拒否ルールは設けません。
-
-##### 複合キーと情報漏洩
-
-テナント固有のデータは複合主キーを使います。
-
-- `users`: `(tenant_id, id)`
-- `documents`: `(tenant_id, id)`
-- `user_roles`: `(tenant_id, user_id, role_id)`
-
-`users.username`の一意性は全体ではなくテナント内に限定します。
-`documents.created_by`は`users`の`(tenant_id, id)`を参照します。
-
-これにより、テナント間のグローバルな主キー衝突を避け、グローバルな一意制約を使う場合に
-生じうる一意制約・外部キー由来のサイドチャネルの一部を回避できます。
-ただし、エラー処理、処理時間、アプリケーションの挙動、その他の制約も確認が必要であり、
-あらゆる情報漏洩経路がなくなるわけではありません。
-
-#### DBロールと権限
-
-スクリプトは次のロールを作成します。
-
-- `app_owner`: サンプルのスキーマとオブジェクトの所有者。`NOLOGIN`。
-- `app_runtime`: アプリケーションが使うログインロール。
-
-runtimeは保護対象のテーブルを所有せず、`BYPASSRLS`を持たないようにします。
-SQLにはパスワードを含めず、次のように対話的に設定します。
-
-```text
-\password app_runtime
+CREATE POLICY documents_owner_access
+ON app.documents
+AS PERMISSIVE
+FOR ALL
+TO app_runtime
+USING (created_by = app.get_current_user_id())
+WITH CHECK (created_by = app.get_current_user_id());
 ```
 
-想定するruntimeの権限は次のとおりです。
+`documents.created_by` は、現在のユーザーが対象行の所有者かを判定するために使用します。
+所有者は操作別の RBAC 権限がなくても、自分の行に対する CRUD が許可されます。
+RBAC と所有者判定は別々の `PERMISSIVE` ポリシーとして `OR` で合成されます。
+既存行の参照、更新後の値、挿入値の判定は、
+前提のサンプルで扱う PostgreSQL の `USING` と `WITH CHECK` の挙動に従います。
 
-| オブジェクト | runtime権限 |
+ロール割り当ての変更は `INSERT` と `DELETE` だけで表現します。
+`app_runtime` には `user_roles` の `UPDATE` 権限を付与しないため、
+対象ユーザーとロールを 1 文で変更するためのポリシーを別途設ける必要がありません。
+
+### 権限判定
+
+`app.has_permission(text)` は、次の関係をたどって要求された権限が存在するかを確認します。
+
+```text
+user_roles -> role_permissions -> permissions
+```
+
+`user_roles` は `app.get_current_tenant_id()` と `app.get_current_user_id()` の両方で絞り込みます。
+`EXISTS` を使い、割り当てられたロールのいずれかに要求された権限があれば `true` を返します。
+
+```sql
+CREATE FUNCTION app.get_current_user_id()
+RETURNS uuid
+LANGUAGE sql
+STABLE
+AS $function$
+    SELECT NULLIF(current_setting('app.user_id', true), '')::uuid;
+$function$;
+
+CREATE FUNCTION app.has_permission(p_permission_name text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, app
+AS $function$
+    SELECT EXISTS
+    (
+        SELECT 1
+        FROM app.user_roles AS ur
+        INNER JOIN app.role_permissions AS rp ON rp.role_id = ur.role_id
+        INNER JOIN app.permissions AS p ON p.id = rp.permission_id
+        WHERE ur.tenant_id = app.get_current_tenant_id()
+          AND ur.user_id = app.get_current_user_id()
+          AND p.name = p_permission_name
+    );
+$function$;
+```
+
+`user_roles` の `SELECT` ポリシーからこの関数を呼び出すため、
+関数が `app_runtime` の権限で同じテーブルを参照すると、同じポリシーを再帰的に評価する可能性があります。
+そのため、検討中の SQL では `app.has_permission(text)` を `SECURITY DEFINER` とし、
+所有者を `app_owner` に設定しています。
+
+この方式は、次の条件に依存します。
+
+| 条件 | 目的 |
 |---|---|
-| `tenants` | なし |
-| `users` | `SELECT` |
-| `user_roles` | `SELECT`、`INSERT`、`DELETE`。`UPDATE`はなし |
-| `documents` | `SELECT`、`INSERT`、`UPDATE`、`DELETE` |
-| `roles`、`permissions`、`role_permissions` | `SELECT` |
+| `app_owner` が `user_roles` を所有する | `SECURITY DEFINER` 関数が所有者権限で割り当てを参照し、`user_roles` のポリシーを再帰的に評価せずに権限を判定できるようにする |
+| `user_roles` では RLS を有効にするが、`FORCE ROW LEVEL SECURITY` は設定しない | 通常の `app_runtime` には RLS を適用しつつ、所有者として実行される権限判定関数には全割り当てを参照させる |
+| `app_runtime` はテーブル所有者ではなく、`BYPASSRLS` も持たない | アプリケーション接続が関数を経由せずに RLS を迂回して `user_roles` を直接参照できないようにする |
+| 関数の `search_path` を固定する | `SECURITY DEFINER` で実行中の名前解決を呼び出し元の環境に依存させず、別スキーマの同名オブジェクトを使われないようにする |
+| 関数内でオブジェクト名をスキーマ修飾する | 固定した `search_path` に加えて参照先を明示し、意図しない関数・テーブルへ解決される経路を減らす |
+| `PUBLIC` から関数の `EXECUTE` 権限を剥奪する | 所有者権限で割り当てを参照できる関数を、権限を明示していない DB ロールから実行できないようにする |
+| `app_runtime` に `EXECUTE` 権限を明示的に付与する | RLS ポリシーから権限判定を実行するために必要なロールだけへ呼び出しを限定する |
 
-ユーザーの作成・ライフサイクル管理は対象外であり、別の管理経路を想定しています。
+`SECURITY DEFINER` 自体が RLS を迂回するわけではありません。
+この例では、関数所有者が `user_roles` の所有者であり、そのテーブルに `FORCE RLS` がないため、
+関数から割り当てを参照できます。
+所有者や `FORCE RLS` の構成を変更する場合は、権限判定方法も再検討する必要があります。
 
-#### セッションコンテキストとコネクションプール
+## DB ロールと接続コンテキスト
 
-アプリケーションのトランザクション開始時にテナントとユーザーを設定します。
+前提のテナント分離サンプルと同じ `app_owner` と `app_runtime` を使用します。
+ユーザーごとの PostgreSQL ロールは作成しません。
+
+テナント分離のサンプルでは、トランザクション開始時に `app.tenant_id` を設定します。
+RBAC では、同じトランザクション内でさらに `app.user_id` を設定します。
 
 ```sql
 BEGIN;
 SET LOCAL app.tenant_id = '00000000-0000-0000-0000-000000000001';
-SET LOCAL app.user_id   = '10000000-0000-0000-0000-000000000001';
+SET LOCAL app.user_id = '10000000-0000-0000-0000-000000000001';
 
 -- Application statements run here.
 
 COMMIT;
 ```
 
-`SET LOCAL`はCOMMITまたはROLLBACKまで有効です。プール接続ではリクエストの識別情報に
-セッション単位の`SET`を使わず、コンテキストを使う文を同じトランザクション内で実行します。
+権限判定関数は両方の値を使用します。
+ユーザー ID が未設定の場合や、テナントとユーザーの組み合わせに対応するロール割り当てがない場合は、
+RBAC の権限を持たないものとして扱います。
 
-トランザクション単位のプーリングは、関連する文を1つのトランザクションに収めれば利用できます。
-文単位のプーリングは、この複数文のトランザクション方式には適しません。
+`SET LOCAL` は値の有効期間を制御しますが、その値の真正性は保証しません。
+認証済みのコンテキスト値を正しく設定する責任はアプリケーションにあります。
+コネクションプールとカスタム設定の信頼境界は、前提のテナント分離サンプルで説明しています。
 
-`SET LOCAL`は値の有効期間を制御しますが、その値の真正性は保証しません。すべてのリクエストが
-共通の`app_runtime`を使うため、アプリケーションサーバーは信頼境界の一部です。
-SQLインジェクションやこのロールによる任意SQL実行により、別テナントのコンテキストを設定される可能性があります。
-署名済みコンテキストの検証やユーザーごとのDB IDなど、より強い認証方法は別の設計であり、
-この例には実装されていません。
+## キー設計の検討
 
-#### 権限モデル
+`tenants`、`users`、`documents` のキー設計は、
+[テナント分離のサンプル](../tenant-isolation/README.md#キー設計の検討)をそのまま使用します。
+RBAC で追加するキーは、次の構成です。
 
-サンプルの権限は次のとおりです。
+- `user_roles` の主キーは `(tenant_id, user_id, role_id)` とする
+- `(tenant_id, user_id)` から `users` の複合主キーを参照する
+- `role_id` から共通の `roles` を参照する
+- `role_permissions` の主キーは `(role_id, permission_id)` とする
+- ロール名と権限名はそれぞれ共通マスタ内で一意にする
 
-- `document.read`
-- `document.create`
-- `document.update`
-- `document.delete`
-- `user.read`
-- `user.role.read`
-- `user.role.assign`
+`user_roles` はテナント ID を持つため、ユーザーへの割り当てが同じテナント内の
+`users` を参照することを外部キーで保証できます。
+ロールと権限の定義は共通ですが、ユーザーへの割り当てはテナント固有です。
 
-初期ロールは次のとおりです。
+## インデックスの検討
 
-| ロール | 権限 |
+権限判定は、次の主キー関係を使う存在確認です。
+
+```text
+user_roles (tenant_id, user_id, role_id)
+role_permissions (role_id, permission_id)
+permissions (name)
+```
+
+`EXISTS` は存在確認の意図を表現し、最初の一致で探索を終了できますが、
+`JOIN` や集計より常に高速とは限りません。
+実データを用いて、インデックスの利用状況、関数の呼び出し回数、`InitPlan`、対象行数を
+`EXPLAIN (ANALYZE, BUFFERS)` で確認します。
+
+逆引きインデックスは、読み取り性能への効果と書き込みコストを測定して必要なものだけを残します。
+`EXPLAIN ANALYZE` はクエリを実際に実行するため、
+更新系の確認はトランザクション内で実行し、`ROLLBACK` してください。
+
+## データ所有者のアクセス
+
+この節では、データ所有者が所有する行に限り、ロールの権限に関係なく CRUD を実行できる構成を扱います。
+したがって、この設計ではロールの付与・解除や `document.delete` 権限の有無だけでは、
+所有者の削除可否を変えられません。
+ここでの「所有者」は `documents.created_by` が現在のユーザー ID と一致するユーザーと定義します。
+`created_by` を所有者として使うのは検討を単純にするためであり、作成者と所有者を別の概念として扱う場合は
+`owner_user_id` などを別に設けます。
+
+所有者による許可は、次のように RBAC と加算します。
+
+```text
+テナント境界
+AND
+(
+  操作に必要な RBAC 権限
+  OR
+  対象行の所有者
+)
+```
+
+テナント境界は引き続き `RESTRICTIVE` ポリシーで必須とします。
+所有者による許可を `RESTRICTIVE` にすると、所有者でない行に対する `admin` などのロール権限まで
+制限してしまうため、所有者の条件も `PERMISSIVE` とします。
+
+現行の SQL では、操作別 RBAC ポリシーに加えて次の所有者ポリシーを設定します。
+
+```sql
+CREATE POLICY documents_owner_access
+ON app.documents
+AS PERMISSIVE
+FOR ALL
+TO app_runtime
+USING (created_by = app.get_current_user_id())
+WITH CHECK (created_by = app.get_current_user_id());
+```
+
+このポリシーにより、`SELECT`、`INSERT`、`UPDATE`、`DELETE` は
+いずれも現在のユーザーが所有者であれば許可されます。
+ロールが必要な権限を持たなくても、所有者であることを理由に操作できます。
+所有者ポリシーと操作別の RBAC ポリシーは `OR` で合成されるため、
+「所有者である」または「操作権限を持つ」のどちらかを満たせば許可されます。
+
+### ロールとの関係
+
+所有者による許可はロール権限より優先されるのではなく、アクセス可能な条件を追加する扱いです。
+したがって、次の結果になります。
+
+| 条件 | 権限がある場合 | 所有者の場合 |
+|---|---|---|
+| 自分が所有する行を参照 | RBAC に必要な権限があれば許可 | `document.read` がなくても許可 |
+| 自分が所有する行を作成 | `document.create` があれば任意の同一テナントの作成者を指定して許可 | `document.create` がなくても、挿入後の所有者が自分なら許可 |
+| 自分が所有する行を更新 | `document.update` があれば許可 | `document.update` がなくても許可 |
+| 自分が所有する行を削除 | `document.delete` があれば許可 | `document.delete` がなくても許可 |
+| 他ユーザーが所有する行 | 操作別の RBAC 権限が必要 | 所有者ではないため許可を追加しない |
+
+`reader` のロールを解除しても、自分が所有する行の CRUD は維持されます。
+したがって、所有者を無条件に CRUD 許可する設計では、削除権限はロールの追加・解除だけでは失われません。
+削除できなくなる主なケースは、次のいずれかです。
+
+- 所有者が別ユーザーへ変更され、削除に必要な RBAC 権限も持たない
+- `app.tenant_id` または `app.user_id` が未設定、または行と一致しない
+- 利用停止や行のロックを判定する `RESTRICTIVE` ポリシーを追加し、その必須条件を満たさない
+- `app_runtime` から `DELETE` の SQL 権限を剥奪する
+- 対象テーブルへ所有者例外を適用しない設計へ変更する
+
+これらと、外部キーやトリガーによる削除失敗は区別します。
+後者は RLS 上の許可があっても、データ操作そのものが完了しないケースです。
+
+同様に、利用停止や権限停止などを所有者アクセスより優先させる「拒否」ルールはありません。
+そのような停止条件が必要な場合は、利用停止ユーザーでは必ず偽になる
+`RESTRICTIVE` ポリシーや認証時の接続拒否を別に設ける必要があります。
+
+### 検討事項
+
+| 観点 | 検討内容 |
 |---|---|
-| Reader | `document.read` |
-| Editor | `document.read`、`document.create`、`document.update` |
-| Administrator | 7つの権限すべて |
+| 適用対象 | 現在の構成で所有者を定義できるのは `documents.created_by` のみです。`users`、`user_roles`、共通マスタへ同じ規則を適用するかをテーブルごとに決める必要があります |
+| 作成者と所有者 | `created_by` は履歴上の作成者を表す名前です。所有者変更が要件にある場合は、監査用の `created_by` と現在の所有者を別カラムへ分けます |
+| `INSERT` | `created_by = app.get_current_user_id()` の `WITH CHECK` が必要です。所有者を任意に設定できると、作成時に他ユーザーの所有権を付与できます |
+| `UPDATE` の `USING` | 更新前の所有者が現在のユーザーなら、自分の行を更新候補にできます。RBAC 権限がない場合、他ユーザーの行は更新対象になりません |
+| `UPDATE` の `WITH CHECK` | 更新後も自分が所有者である必要があります。所有者変更の権限を別途認めない限り、所有者自身による譲渡は拒否します |
+| 所有者の変更 | すべての所有者変更を禁止するか、`admin` などの管理権限を持つ場合だけ許可するかを決めます。所有者カラムへの `UPDATE` 権限を列単位で制限する方法も必要です |
+| `DELETE` | 所有者はロール権限なしで自分の行を削除できます。業務上削除禁止、論理削除、承認が必要なら所有者例外とは別の制約を設けます |
+| `user_roles` | `user_roles` の行を所有者アクセスとして扱うと、自分のロール割り当てを追加できる自己権限昇格になる可能性があります。この例では所有者例外を適用しません |
+| ロールの失効 | 所有者アクセスを残すため、ロール削除だけでは自分の行へのアクセスを停止できません。利用停止や全操作停止には別の必須条件が必要です |
+| テナント境界 | 所有者ポリシーはテナントポリシーの代わりではなく、`RESTRICTIVE` のテナント条件と必ず `AND` で組み合わせます |
+| SQL 権限 | RLS で所有者を許可しても、`app_runtime` に対象の SQL コマンド権限がなければ操作できません。無制限な CRUD とするなら既存の `SELECT`、`INSERT`、`UPDATE`、`DELETE` を維持します |
+| `RETURNING` と `SELECT` | `UPDATE` や `DELETE` で `RETURNING` された行を参照するには、所有者でも対応する `SELECT` ポリシーが必要です。`documents_owner_access` はその `SELECT` も含めます |
+| コンテキストの真正性 | `app.user_id` を任意に変更できる場合、任意の所有者になりすませます。認証済みのコンテキストを正しく設定することは所有者制御の前提です |
+| 外部キーとユーザー削除 | 所有者のユーザーが削除された場合、外部キー、移管、論理削除のいずれで行を維持するかを決めます |
+| 性能 | `created_by` による所有者検索をよく行う場合、`documents(tenant_id, created_by)` が利用されるかを実測して判断します |
 
-`user.role.read`があれば現在のテナント内の全ユーザーのロール割り当てを参照できます。
-なければ自分の割り当てだけを参照できます。
+### 所有者アクセスのテスト項目
 
-`user.role.assign`は同一テナントの**他のユーザー**へのロール追加・解除を許可します。
-自分自身の変更は禁止します。Administratorは他のユーザーにAdministratorを付与できます。
-`user_roles`にUPDATE権限やポリシーは設けず、INSERTとDELETEで割り当てを表します。
+`05_tests.sql` では、少なくとも次を確認します。
 
-初期ポリシーでは、自分の行を含めて`users`の参照に`user.read`が必要です。
-自分の行の参照を例外として認めるかは未決事項です。
+- `reader` などのロールは、自分が所有しない行に対して従来の権限だけを持つ
+- ロールを持たないユーザーでも、自分が所有する行だけは参照・作成・更新・削除できる
+- 所有者は `document.read`、`document.create`、`document.update`、`document.delete` がなくても
+  自分の行を参照・更新・削除できる
+- 所有者は `created_by` に自分を指定した行だけを挿入できる
+- 所有者が他ユーザーの行を更新・削除できない
+- `UPDATE` 後に所有者を他ユーザーへ変更する操作が、想定したロール以外では拒否される
+- 同じユーザー ID を別テナントで使っている場合も、所有者判定だけでテナント境界を越えない
+- `admin` は所有者でない同一テナントの行も RBAC 権限で操作できる
+- `user_roles` から自分自身のロールを追加できず、所有者アクセスによって権限昇格しない
 
-#### `SECURITY DEFINER`の権限判定関数
+所有者ポリシーは現在の SQL に適用済みです。
+作成者と所有者を分離するか、所有権を譲渡できる対象と経路をどうするかは未決事項として残します。
 
-`app.has_permission(text)`は`SECURITY DEFINER`のSQL関数です。`EXISTS`を使い、
-現在のテナント・ユーザー、割り当てられたロール、権限を確認します。
+## テストデータと期待権限
 
-関数は`app_owner`が所有します。`user_roles`では`FORCE ROW LEVEL SECURITY`を設定しないため、
-テーブル所有者は関数の評価時にRLSを迂回できます。これにより、`user_roles`の
-SELECTポリシーが`app.has_permission()`を呼ぶ場合のポリシー再帰を避けます。
+シードデータは同一テナント内の次の 4 ユーザーを使用します。
 
-サンプルに含まれる主な安全対策は次のとおりです。
+| ユーザー | ロール |
+|---|---|
+| Alice | `admin` |
+| Bob | `reader` |
+| Carol | `reader` + `editor` |
+| Eve | なし |
 
-- `search_path`を`pg_catalog, app`に固定する。
-- テーブルをスキーマ修飾する。
-- `PUBLIC`から`EXECUTE`を剥奪する。
-- `app_runtime`に明示的に`EXECUTE`を付与する。
-- 関数所有者はスーパーユーザーではなく、`BYPASSRLS`を持たない。
+### ドキュメント操作
 
-`SECURITY DEFINER`が自動的にRLSを迂回するわけではありません。
-ここでの挙動は、関数所有者が`user_roles`の所有者であり、そのテーブルにFORCEがないことに依存します。
-より厳格な環境では、一般のオブジェクト所有者とは別のNOLOGIN関数所有者を使うことも検討できます。
-
-`app.has_permission()`は`users`テーブルを参照しません。2つの設定値を`user_roles`に
-組み合わせて照合し、割り当てがなければ`false`を返します。`app.user_id`が
-`app.tenant_id`に所属するかを別関数で検証する仕組みはありません。
-真正なコンテキストを設定する責任はアプリケーションにあります。
-
-#### テスト用のユーザーと期待する動作
-
-初期データは次のとおりです。
-
-- Tenant A: Alice（Administrator）、Bob（Reader）、Carol（Reader + Editor）
-- Tenant B: Dave（Administrator）
-- Tenant Aのドキュメント: Aliceが作成したA1、Bobが作成したA2
-- Tenant Bのドキュメント: Daveが作成したB1
-
-ドキュメントに対する期待権限は次のとおりです。
-
-| 操作 | Alice（A） | Bob（A） | Carol（A） | Dave（B） |
+| 操作 | Alice | Bob | Carol | Eve |
 |---|---|---|---|---|
-| SELECT | 許可 | 許可 | 許可 | 許可 |
-| INSERT | 許可 | 拒否 | 許可 | 許可 |
-| UPDATE | 許可 | 拒否 | 許可 | 許可 |
-| DELETE | 許可 | 拒否 | 拒否 | 許可 |
+| `SELECT` | 同一テナント全件 | 同一テナント全件 | 同一テナント全件 | 自分の所有行だけ |
+| `INSERT` | 同一テナント内で許可 | 自分を所有者とする行だけ | 同一テナント内で許可 | 自分を所有者とする行だけ |
+| `UPDATE` | 同一テナント全件 | 自分の所有行だけ | 同一テナント全件 | 自分の所有行だけ |
+| `DELETE` | 同一テナント全件 | 自分の所有行だけ | 自分の所有行だけ | 自分の所有行だけ |
 
-各ユーザーは自分のテナント内でのみ操作します。テナントを越えて付与された権限ではありません。
+これらの結果は、`app.tenant_id` で選択した同一テナント内だけに適用します。
+テナント越境の動作は、この RBAC サンプルではなく前提のテナント分離サンプルで確認します。
 
-ロール割り当てについての期待結果は次のとおりです。
+### ロール割り当て
 
-- AliceはBobにEditorを付与できる。
-- Aliceは自分自身のロール割り当てを変更できない。
-- Bobはロールを付与・解除できない。
-- AliceはTenant Aの他のユーザーにAdministratorを付与できる。
-- 他テナントの割り当ては`user_roles`を使って変更できない。
+| 操作 | 期待結果 |
+|---|---|
+| Alice が Bob にロールを付与する | 許可 |
+| Alice が Bob のロールを解除する | 許可 |
+| Alice が他ユーザーに `admin` を付与する | 許可 |
+| Alice が自身のロールを追加・解除する | 拒否 |
+| Bob が他ユーザーのロールを追加・解除する | 拒否 |
+| Bob が自身の割り当てを参照する | 許可 |
+| Bob が他ユーザーの割り当てを参照する | 拒否 |
+| Alice が現在のテナント内の全割り当てを参照する | 許可 |
 
-##### RLSの結果の違い
+### コンテキストとコマンドの結果
 
-- `USING`で除外された行は通常SELECTから見えず、その行だけを対象とするUPDATEやDELETEは0件になる。
-- INSERTまたはUPDATE後の行が`WITH CHECK`に拒否されるとエラーになる。
-- 外部キーや一意制約のエラーは、設計によっては情報を漏らす可能性がある。
-  複合キーは一部のケースを減らすが、すべてのエラーを区別不能にはしない。
-- UPDATE、WHERE、RETURNINGにはSELECT権限やSELECTポリシーが関係する場合がある。
-  アプリケーションで使うSQL文を確認する。
+| 状態 | 期待結果 |
+|---|---|
+| `app.user_id` が未設定 | RBAC 権限判定は `false` で、所有者判定にも一致しない |
+| 対応するロール割り当てがない | RBAC 権限判定は `false` だが、自分が所有する行には所有者権限がある |
+| 未定義の権限名 | 権限判定は `false` |
+| コンテキスト値が不正な UUID | UUID 変換エラー |
+| `INSERT` が許可されない | RLS の `WITH CHECK` エラー |
+| `USING` で `UPDATE` または `DELETE` の対象が見えない | 対象 0 件 |
+| `COMMIT` または `ROLLBACK` 後 | トランザクション前のコンテキストに戻る |
 
-SQLのテストファイルは実行例であり、期待結果をコメントに記載しています。
-意図したエラーが後続のテストを中断しないよう、エラーになるケースは個別またはセーブポイント内で実行します。
+アプリケーションでは、成功した対象 0 件と認可エラーを区別する必要があります。
+また、`RETURNING` や参照列によっては対応する `SELECT` 権限とポリシーも必要です。
+拒否されたコマンドがすべて同じ結果になるとは仮定せず、実際にアプリケーションが使用する SQL を確認します。
 
-#### 性能に関する考慮事項
+DB の詳細なエラー内容は、外部 API のクライアントへそのまま返さないでください。
 
-`app.has_permission()`は存在確認を表す`EXISTS`を使用し、条件に合う行を見つけると
-探索を終了できる場合があります。ただし、JOINや集計より常に速い保証はありません。
-代表的なデータと`EXPLAIN (ANALYZE, BUFFERS)`で比較します。
+## 動作確認結果
 
-主キーは主な検索方向を支えます。
+[`05_tests.sql`](./sql/05_tests.sql) を実行した結果です。すべて想定どおりです。
 
-- `user_roles(tenant_id, user_id, role_id)`
-- `role_permissions(role_id, permission_id)`
-- `permissions(name)`の一意制約
+| # | 操作 | 結果 |
+|---|---|---|
+| 1 | テナント ID とユーザー ID を両方未設定、またはユーザー ID だけ設定して文書を参照 | RBAC 権限は `false` となり、`documents` は 0 件 |
+| 2 | Alice（`admin`）でユーザー、ロール割り当て、Bob 所有の文書を操作し、`Tenant B` の文書も参照 | 同一テナント内ではすべて成功。未定義権限は `false`、`Tenant B` の文書は 0 件 |
+| 3 | Bob（`reader`）で文書と自分のロール割り当てを操作 | `Tenant A` の文書はすべて参照可能。作成・更新・削除は自分が所有者の行だけ成功し、他人所有への変更は 0 件または RLS 違反 |
+| 4 | Carol（`reader` + `editor`）で文書を操作 | 参照・作成・更新は同一テナント全体で可能。削除は所有者ポリシーに一致する自分の行だけ成功 |
+| 5 | ロールなしの Eve で文書を操作 | `app.has_permission()` はすべて `false`。自分を `created_by` にした文書だけ CRUD が可能 |
+| 6 | Alice で Bob への `editor`・`admin` の追加・解除と、自分のロール割り当て変更を実行 | 他ユーザーへの追加・解除は成功。自分への追加・解除は拒否または 0 件、`user_roles` の `UPDATE` は SQL 権限で拒否 |
+| 7 | ユーザー ID を未設定、不正な UUID、存在しない UUID にして権限判定と文書参照を実行 | 未設定・存在しない ID は権限 `false`、文書 0 件。不正な UUID は変換エラー |
+| 8 | `SET LOCAL` のコンテキストを `ROLLBACK` 後に確認 | 次のトランザクションで `app.tenant_id` と `app.user_id` は未設定 |
+| 9 | `SET LOCAL` のコンテキストを `COMMIT` 後に同じ接続で確認 | 次のトランザクションで `app.tenant_id` と `app.user_id` は未設定 |
 
-次の逆引きインデックスは候補であり、常に必要というわけではありません。
+実行方法：
 
-- `user_roles(role_id, user_id)`
-- `role_permissions(permission_id, role_id)`
-- `documents(tenant_id, created_by)`
+```sh
+createdb -h pgsql -U postgres demo_authz_rbac
+psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/01_role.sql
+psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/02_tenant-isolation-schema.sql
+psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/03_tenant-rbac-schema.sql
+psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/04_seed.sql
+psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/05_tests.sql
+```
 
-実際のクエリ計画と負荷に基づいて残すか削除するか判断します。`STABLE`は文のスナップショット内で
-関数が安定していることを意味し、1回だけ評価される保証ではありません。
-SQL関数のインライン化、InitPlan、ポリシーの行ごとの評価を実際の計画で確認します。
-更新系の`EXPLAIN ANALYZE`はトランザクション内で実行し、ROLLBACKします。
+`01_role.sql` と `02_tenant-isolation-schema.sql` はテナント分離のファイルのシンボリックリンクになっています。
 
-#### 実行順序
+## 未決事項
 
-`01`〜`09`はDB管理者または適切なオブジェクト所有者権限で実行します。
-テストは各トランザクション内に必要なコンテキストを設定し、`app_runtime`として実行します。
-ファイルは[sql](./sql/)にあります。
+- 現在 `documents.created_by` で表している所有者を、`owner_user_id` と分離するか
+- `document.update` を持つロールが `created_by` まで変更できる現行構成に対し、
+  所有権変更を禁止するか、列権限または `document.owner.transfer` で分離するか
+- 利用停止や全操作停止を所有者アクセスより優先させる方法
+- PostgreSQL 19.0 で確認したほか、正式に対応する PostgreSQL のバージョン範囲
+- 実データに対するインデックスと権限判定方式の性能
 
-##### テナント分離の段階
-
-1. `01_roles_and_schema.sql`
-2. `02_tenant_tables.sql`
-3. `03_tenant_privileges.sql`
-4. `04_tenant_isolation.sql`
-5. `05_tenant_seed.sql`
-6. `10_tenant_tests.sql`
-
-##### RBACの段階
-
-1. `06_rbac_tables.sql`
-2. `07_rbac_privileges.sql`
-3. `08_rbac_functions_and_policies.sql`
-4. `09_rbac_seed.sql`
-5. `11_rbac_tests.sql`
-6. `12_performance.sql`
-
-シードには再現可能な固定UUIDを使っています。初期状態のサンプルDBで1回実行します。
-スクリプトは学習順序を示すためのものであり、完全に冪等なマイグレーションではありません。
-
-#### 未決事項
-
-以下は最終的な制限ではなく、意図的に残した未決事項です。
-
-1. アプリケーションが真正なコンテキストを設定すると信頼してよいか、DBで署名を検証するか。
-2. `SECURITY DEFINER`関数の所有者に`app_owner`を使うか、専用のNOLOGINロールを使うか。
-3. `user.read`を持たないユーザーにも、自分の`users`行の参照を許可するか。
-4. 別の関数所有者構成により、`user_roles`にFORCE RLSを設定できるか。
-5. ユーザーの作成・更新・削除をどの管理経路で行うか。
-6. 共通ロール・権限・対応表をどの管理経路で管理するか。
-7. `documents.updated_at`をトリガーで更新するか。
-8. アプリケーションの`UPDATE ... WHERE ... RETURNING`に必要なSELECTポリシー・権限は何か。
-9. どの逆引きインデックスや権限判定方式が実測上必要か。
-10. サンプルの正式な対象とするPostgreSQLのメジャーバージョンをどれにするか。
-11. pgTAPなどの自動テストフレームワークを使うか。
-
-#### 今後の実験
-
-- 同一テナント内でユーザー名を重複させた場合と、異なるテナントで重複させた場合を比較する。
-- テナントの複合キーと、グローバルな一意キーに`UNIQUE (tenant_id, id)`を加える方式を比較する。
-- `EXISTS`、JOIN、その他の権限判定方式の実行計画を確認する。
-- `SECURITY DEFINER`と`SECURITY INVOKER`を比較し、RLSの再帰を観察する。
-- 実際のプール設定でCOMMITとROLLBACKの両方について`SET LOCAL`の解除を確認する。
-- SQLSTATEを記録し、DBの生のエラー詳細はAPIクライアントに直接返さない。
+これらは要件や運用環境によって変わるため、別の構成も含めて検証が必要です。

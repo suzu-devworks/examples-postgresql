@@ -28,7 +28,7 @@ CREATE TABLE app.documents (
         REFERENCES app.users (tenant_id, id)
 );
 
-CREATE FUNCTION app.current_tenant_id()
+CREATE FUNCTION app.get_current_tenant_id()
 RETURNS uuid
 LANGUAGE sql
 STABLE
@@ -36,21 +36,21 @@ AS $$
     SELECT NULLIF(current_setting('app.tenant_id', true), '')::uuid;
 $$;
 
-REVOKE ALL ON FUNCTION app.current_tenant_id() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.current_tenant_id() TO app_runtime;
+REVOKE ALL ON FUNCTION app.get_current_tenant_id() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.get_current_tenant_id() TO app_runtime;
 
 ALTER TABLE app.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE app.documents ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY users_tenant_isolation ON app.users
 AS RESTRICTIVE FOR ALL TO app_runtime
-USING (tenant_id = app.current_tenant_id())
-WITH CHECK (tenant_id = app.current_tenant_id());
+USING (tenant_id = app.get_current_tenant_id())
+WITH CHECK (tenant_id = app.get_current_tenant_id());
 
 CREATE POLICY documents_tenant_isolation ON app.documents
 AS RESTRICTIVE FOR ALL TO app_runtime
-USING (tenant_id = app.current_tenant_id())
-WITH CHECK (tenant_id = app.current_tenant_id());
+USING (tenant_id = app.get_current_tenant_id())
+WITH CHECK (tenant_id = app.get_current_tenant_id());
 
 CREATE POLICY users_tenant_access ON app.users
 FOR SELECT TO app_runtime

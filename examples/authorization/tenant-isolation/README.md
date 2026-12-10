@@ -91,8 +91,8 @@ UUID v4、v7 のどちらでも `uuid` 型へ格納できます。外部シス�
 ```sql
 CREATE POLICY documents_tenant_isolation ON app.documents
 AS RESTRICTIVE FOR ALL TO app_runtime
-USING (tenant_id = app.current_tenant_id())
-WITH CHECK (tenant_id = app.current_tenant_id());
+USING (tenant_id = app.get_current_tenant_id())
+WITH CHECK (tenant_id = app.get_current_tenant_id());
 ```
 
 PostgreSQL が行を許可するには、実行するロールと操作に適用されるポリシーについて、次の両方を満たす必要があります。
@@ -114,9 +114,9 @@ RESTRICTIVE ポリシーがすべて真
 | `documents` | `documents_tenant_access` | `PERMISSIVE` | すべての操作 | `true` |
 
 したがって、実質的な条件は `PERMISSIVE` 条件の `true` と、`RESTRICTIVE` 条件の
-`tenant_id = app.current_tenant_id()` の両方を満たすことです。
+`tenant_id = app.get_current_tenant_id()` の両方を満たすことです。
 `PERMISSIVE` ポリシーが `true` でも、`RESTRICTIVE` ポリシーがテナント境界を強制します。
-テナント ID が未設定の場合は `app.current_tenant_id()` が `NULL` を返すため、一致する行はありません。
+テナント ID が未設定の場合は `app.get_current_tenant_id()` が `NULL` を返すため、一致する行はありません。
 
 ### ユーザー権限のポリシーを追加する場合
 
@@ -173,12 +173,12 @@ SQL 権限があっても RLS を満たさない行にはアクセスできず�
 BEGIN;
 SET LOCAL app.tenant_id = '00000000-0000-0000-0000-000000000001';
 SELECT * FROM app.documents
-WHERE tenant_id = app.current_tenant_id();
+WHERE tenant_id = app.get_current_tenant_id();
 COMMIT;
 ```
 
 `SET LOCAL` はトランザクション終了時に元に戻るため、コネクションプールで別テナントの値が残る事故を防げます。
-`SET`（`LOCAL` なし）は使わないこと。未設定の場合、`app.current_tenant_id()` は `NULL` を返し、
+`SET`（`LOCAL` なし）は使わないこと。未設定の場合、`app.get_current_tenant_id()` は `NULL` を返し、
 `RESTRICTIVE` ポリシーを満たさないため、何も参照・操作できません。
 空のテナント ID も `NULL` として扱い、不正な UUID はエラーになります。
 
@@ -281,7 +281,7 @@ CREATE INDEX ix_documents_tenant_created_by
 ```sh
 createdb -h pgsql -U postgres demo_authz_isolation
 psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/01_role.sql
-psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/02_schema.sql
+psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/02_tenant-isolation-schema.sql
 psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/03_seed.sql
 psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/04_tests.sql
 ```
