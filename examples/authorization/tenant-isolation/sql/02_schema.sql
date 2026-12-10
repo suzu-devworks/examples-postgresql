@@ -40,9 +40,7 @@ REVOKE ALL ON FUNCTION app.current_tenant_id() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.current_tenant_id() TO app_runtime;
 
 ALTER TABLE app.users ENABLE ROW LEVEL SECURITY;
-ALTER TABLE app.users FORCE ROW LEVEL SECURITY;
 ALTER TABLE app.documents ENABLE ROW LEVEL SECURITY;
-ALTER TABLE app.documents FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY users_tenant_isolation ON app.users
 AS RESTRICTIVE FOR ALL TO app_runtime

@@ -1,5 +1,4 @@
 -- Run as a superuser in demo_authz_isolation.
--- FORCE ROW LEVEL SECURITY applies to the table owner.
 INSERT INTO app.tenants (id, name) VALUES
 ('00000000-0000-0000-0000-000000000001', 'Tenant A'),
 ('00000000-0000-0000-0000-000000000002', 'Tenant B');
