@@ -6,7 +6,8 @@
     ".editorconfig",
     ".git*",
     "*.lock",
-    "*.sql"
+    "*.sql",
+    "*.sh"
   ],
   "dictionaryDefinitions": [],
   "dictionaries": [],
@@ -18,6 +19,7 @@
     "NOLOGIN",
     "pgsql",
     "plpgsql",
+    "psql",
     "SETOF",
     "timestamptz"
   ],

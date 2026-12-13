@@ -25,33 +25,12 @@
         "EditorConfig.EditorConfig",
         "streetsidesoftware.code-spell-checker",
         "DavidAnson.vscode-markdownlint",
-        "ms-ossdata.vscode-pgsql",
-        "ReneSaarsoo.sql-formatter-vsc"
+        "ms-ossdata.vscode-pgsql"
       ],
       "settings": {
-        "[sql]": {
-          "editor.defaultFormatter": "ReneSaarsoo.sql-formatter-vsc",
-          "editor.formatOnPaste": true,
-          "editor.formatOnSave": true
-        },
         // Disable CodeLens for tests and references in the web devcontainer to avoid performance issues
         "dotnet.codeLens.enableTestsCodeLens": false,
         "dotnet.codeLens.enableReferencesCodeLens": false,
-        // SQL Formatter settings
-        "SQL-Formatter-VSCode.dialect": "postgresql",
-        // "SQL-Formatter-VSCode.ignoreTabSettings": false,
-        // "SQL-Formatter-VSCode.tabSizeOverride": 2,
-        // "SQL-Formatter-VSCode.insertSpacesOverride": true,
-        "SQL-Formatter-VSCode.keywordCase": "upper",
-        "SQL-Formatter-VSCode.dataTypeCase": "upper",
-        "SQL-Formatter-VSCode.functionCase": "upper",
-        "SQL-Formatter-VSCode.identifierCase": "lower",
-        // "SQL-Formatter-VSCode.indentStyle": "standard" (deprecated),
-        "SQL-Formatter-VSCode.logicalOperatorNewline": "before",
-        "SQL-Formatter-VSCode.expressionWidth": 120,
-        "SQL-Formatter-VSCode.linesBetweenQueries": 1,
-        "SQL-Formatter-VSCode.denseOperators": false,
-        "SQL-Formatter-VSCode.newlineBeforeSemicolon": false,
         // Enable Copilot Chat code generation to use instruction files
         "github.copilot.chat.codeGeneration.useInstructionFiles": true
       }
