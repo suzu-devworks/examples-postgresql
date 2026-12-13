@@ -1,4 +1,4 @@
--- Run as a superuser in demo_authz_isolation with psql -v ON_ERROR_STOP=1.
+-- Run as a superuser in demo_authz_isolation.
 -- SET ROLE uses the same privileges and RLS policies as the runtime role.
 -- Each check raises an exception on failure. The script passes only if it
 -- reaches the end without an uncaught exception.
@@ -139,4 +139,7 @@ BEGIN
     END IF;
 END;
 $$;
+
 ROLLBACK;
+
+\echo '👍 All tests completed successfully.'

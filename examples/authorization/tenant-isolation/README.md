@@ -279,12 +279,11 @@ CREATE INDEX ix_documents_tenant_created_by
 実行手順：
 
 ```sh
-createdb -h pgsql -U postgres demo_authz_isolation
-psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/01_role.sql
-psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/02_tenant-isolation-schema.sql
-psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/03_seed.sql
-psql -X -h pgsql -U postgres -d demo_authz_isolation -v ON_ERROR_STOP=1 -f sql/04_tests.sql
+./run-tests.sh
 ```
+
+接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
+スクリプトは既存の `demo_authz_isolation` を削除してから再作成します。
 
 ## 未決事項
 

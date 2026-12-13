@@ -619,13 +619,11 @@ DB の詳細なエラー内容は、外部 API のクライアントへそのま
 実行方法：
 
 ```sh
-createdb -h pgsql -U postgres demo_authz_rbac
-psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/01_role.sql
-psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/02_tenant-isolation-schema.sql
-psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/03_tenant-rbac-schema.sql
-psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/04_seed.sql
-psql -X -h pgsql -U postgres -d demo_authz_rbac -v ON_ERROR_STOP=1 -f sql/05_tests.sql
+./run-tests.sh
 ```
+
+接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
+スクリプトは既存の `demo_authz_rbac` を削除してから再作成します。
 
 `01_role.sql` と `02_tenant-isolation-schema.sql` はテナント分離のファイルのシンボリックリンクになっています。
 

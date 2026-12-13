@@ -1,8 +1,6 @@
--- Run as a database administrator after 04_seed.sql with
--- psql -v ON_ERROR_STOP=1.
+-- Run as a database administrator after 04_seed.sql.
 -- Each block uses app_runtime for the duration of one transaction. The
 -- script succeeds only when every assertion completes without an exception.
-\set ON_ERROR_STOP on
 
 -- 1: Tenant and user context are both required.
 BEGIN;
@@ -262,7 +260,7 @@ SET LOCAL ROLE app_runtime;
 SET LOCAL app.tenant_id = '00000000-0000-0000-0000-000000000001';
 SET LOCAL app.user_id = '10000000-0000-0000-0000-000000000004';
 
-DO $assert_owner$
+DO $$
 DECLARE
     v_document_id uuid;
     v_affected integer;
@@ -330,7 +328,7 @@ BEGIN
         RAISE EXCEPTION 'Owner delete affected % rows', v_affected;
     END IF;
 END;
-$assert_owner$;
+$$;
 
 ROLLBACK;
 
@@ -340,7 +338,7 @@ SET LOCAL ROLE app_runtime;
 SET LOCAL app.tenant_id = '00000000-0000-0000-0000-000000000001';
 SET LOCAL app.user_id = '10000000-0000-0000-0000-000000000001';
 
-DO $assert_assignment$
+DO $$
 DECLARE
     v_affected integer;
 BEGIN
@@ -399,7 +397,7 @@ BEGIN
         NULL;
     END;
 END;
-$assert_assignment$;
+$$;
 
 ROLLBACK;
 
@@ -408,7 +406,7 @@ BEGIN;
 SET LOCAL ROLE app_runtime;
 SET LOCAL app.tenant_id = '00000000-0000-0000-0000-000000000001';
 
-DO $assert_context_errors$
+DO $$
 BEGIN
     IF app.has_permission('document.read')
        OR (SELECT count(*) FROM app.documents) <> 0 THEN
@@ -433,7 +431,7 @@ BEGIN
         RAISE EXCEPTION 'Unknown user context must fail closed';
     END IF;
 END;
-$assert_context_errors$;
+$$;
 
 ROLLBACK;
 
@@ -446,14 +444,14 @@ ROLLBACK;
 
 BEGIN;
 SET LOCAL ROLE app_runtime;
-DO $assert_context_cleanup$
+DO $$
 BEGIN
     IF app.get_current_tenant_id() IS NOT NULL
        OR app.get_current_user_id() IS NOT NULL THEN
         RAISE EXCEPTION 'Transaction-local context remained after ROLLBACK';
     END IF;
 END;
-$assert_context_cleanup$;
+$$;
 ROLLBACK;
 
 -- 9: SET LOCAL context is cleared after COMMIT.
@@ -465,12 +463,14 @@ COMMIT;
 
 BEGIN;
 SET LOCAL ROLE app_runtime;
-DO $assert_commit_cleanup$
+DO $$
 BEGIN
     IF app.get_current_tenant_id() IS NOT NULL
        OR app.get_current_user_id() IS NOT NULL THEN
         RAISE EXCEPTION 'Transaction-local context remained after COMMIT';
     END IF;
 END;
-$assert_commit_cleanup$;
+$$;
 ROLLBACK;
+
+\echo '👍 All tests completed successfully.'

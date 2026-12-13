@@ -384,13 +384,12 @@ adminが２人いて、同時に互いを降格させると、それぞれのト
 
 実行手順：
 
-``` bash
-createdb -h pgsql -U postgres demo_authz_rebac
-psql -X -h pgsql -U postgres -d demo_authz_rebac -v ON_ERROR_STOP=1 -f sql/01_role.sql
-psql -X -h pgsql -U postgres -d demo_authz_rebac -v ON_ERROR_STOP=1 -f sql/02_rebac-schema.sql
-psql -X -h pgsql -U postgres -d demo_authz_rebac -v ON_ERROR_STOP=1 -f sql/03_seed.sql
-psql -X -h pgsql -U postgres -d demo_authz_rebac -f sql/04_tests.sql # エラーになるケースを含むため ON_ERROR_STOP は付けない
+```sh
+./run-tests.sh
 ```
+
+接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
+スクリプトは既存の `demo_authz_rebac` を削除してから再作成します。
 
 `01_role.sql` はテナント分離のファイルへのシンボリックリンクです。
 `04_tests.sql` は確認後に `entries`、`space_members`、`spaces` のテストデータを削除し、

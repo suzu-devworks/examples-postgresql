@@ -1,8 +1,6 @@
--- Run as a superuser in demo_authz_shared with
--- psql -v ON_ERROR_STOP=1.
+-- Run as a superuser in demo_authz_shared.
 -- SET ROLE uses the same privileges and RLS policies as the runtime role.
 -- Test numbers correspond to the results table in README.md.
-\set ON_ERROR_STOP on
 
 BEGIN;
 SET LOCAL ROLE app_runtime;
@@ -369,3 +367,5 @@ END;
 $$;
 
 ROLLBACK;
+
+\echo '👍 All tests completed successfully.'

@@ -514,13 +514,11 @@ PostgreSQL 19.0 で、すべて想定どおりです。
 実行方法：
 
 ```sh
-createdb -h pgsql -U postgres demo_authz_shared
-psql -X -h pgsql -U postgres -d demo_authz_shared -v ON_ERROR_STOP=1 -f sql/01_role.sql
-psql -X -h pgsql -U postgres -d demo_authz_shared -v ON_ERROR_STOP=1 -f sql/02_tenant-isolation-schema.sql
-psql -X -h pgsql -U postgres -d demo_authz_shared -v ON_ERROR_STOP=1 -f sql/03_tenant-shared-schema.sql
-psql -X -h pgsql -U postgres -d demo_authz_shared -v ON_ERROR_STOP=1 -f sql/04_seed.sql
-psql -X -h pgsql -U postgres -d demo_authz_shared -v ON_ERROR_STOP=1 -f sql/05_tests.sql
+./run-tests.sh
 ```
+
+接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
+スクリプトは既存の `demo_authz_shared` を削除してから再作成します。
 
 各 SQL ファイルの役割は次のとおりです。
 
