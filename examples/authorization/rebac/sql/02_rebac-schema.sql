@@ -1,41 +1,21 @@
--- ============================================================
--- テナント間データ共有 ReBAC（親オブジェクトによる権限継承）サンプル実装
--- PostgreSQL 16+ / 行レベルセキュリティ (RLS)
--- # 本システムでは権限継承の親オブジェクトを「スペース(space)」と呼ぶ
--- ============================================================
--- ---------- DBロール ----------
--- ※ admin/editor/viewer は「アプリケーションロール」で別物
--- app_owner : テーブル・関数の所有者（マイグレーション用）。RLSの対象外
--- app_user : アプリケーション用ロール。RLSが必ず効く。
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_owner') THEN
-    CREATE ROLE app_owner nologin;
-  END IF;
-END
-$$;
-
--- CREATE ROLE app_user login password '...';
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') THEN
-    CREATE ROLE app_user login;
-  END IF;
-END
-$$;
+-- Run as a database administrator after 01_role.sql.
+\set ON_ERROR_STOP on
 
 CREATE SCHEMA app AUTHORIZATION app_owner;
+REVOKE ALL ON SCHEMA app FROM PUBLIC;
+GRANT USAGE ON SCHEMA app TO app_runtime;
 
 SET ROLE app_owner;
 
--- ---------- 現在のテナント ----------
--- アプリはトランザクション開始じに　SET LOCAL app.tenant_id = '<テナントID>'; を実行する
--- 未設定なら NULL を返し、全ポリシーが偽になる（何も見えない）。
+-- The application sets the authenticated tenant at transaction start.
+-- A missing context returns NULL and denies access through every policy.
 CREATE FUNCTION app.get_current_tenant_id () returns UUID language sql stable AS $$
-  SELECT nullif(current_setting('app.current_tenant_id', true), '')::uuid;
+  SELECT nullif(current_setting('app.tenant_id', true), '')::uuid;
 $$;
 
--- ---------- テーブル ----------
+REVOKE ALL ON FUNCTION app.get_current_tenant_id() FROM PUBLIC;
+
+-- Tables
 CREATE TABLE app.tenants (id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(), name TEXT NOT NULL);
 
 CREATE TABLE app.spaces (
@@ -75,26 +55,8 @@ CREATE TABLE app.entries (
 
 CREATE INDEX ON app.entries (space_id, updated_at DESC);
 
-INSERT INTO
-  app.role_permissions (role, permission)
-VALUES
-  ('admin', 'read'),
-  ('admin', 'create'),
-  ('admin', 'update'),
-  ('admin', 'manage_members'),
-  ('editor', 'read'),
-  ('editor', 'create'),
-  ('editor', 'update'),
-  ('viewer', 'read'),
-  -- 作成者以外による削除の範囲（ビジネス要件で選択する。どちらか一方を admin に付与）
-  --  delete_orphaned: 孤立データ（作者が有効なメンバー出ないデータ）だけ削除できる
-  --  delete_any: スペース内の全データを削除できる
-  ('admin', 'delete_orphaned');
-
--- ---------- ポリシー判定点(RDP): 認可判定はこの関数に一元化 ----------
--- 現在のテナントが指定権限のスペースIDの集合を返す。
--- SECURITY DEFINER： space_members のRLSを経由せずに引くため（循環回避）.
--- 将来、親子、移譲などの経路はここに UNION で足す。
+-- Centralize policy decisions in this SECURITY DEFINER function.
+-- It bypasses space_members RLS to avoid recursive policy evaluation.
 CREATE FUNCTION app.find_permitted_space_ids (perm TEXT) returns setof UUID language sql stable security definer rows 10
 SET
   search_path = pg_temp,
@@ -107,8 +69,10 @@ SET
   AND rp.permission = perm;
 $$;
 
--- ---------- トリガー ----------
--- スペース作成者を自動で admin メンバーにする
+REVOKE ALL ON FUNCTION app.find_permitted_space_ids(text) FROM PUBLIC;
+
+-- Triggers
+-- Add the space creator as an administrator.
 CREATE FUNCTION app.add_space_creator_as_admin () returns trigger language plpgsql security definer
 SET
   search_path = pg_temp,
@@ -123,10 +87,8 @@ CREATE TRIGGER spaces_add_creator_as_admin
 AFTER INSERT ON app.spaces FOR EACH ROW
 EXECUTE FUNCTION app.add_space_creator_as_admin ();
 
--- 有効な admin が0人になる変更を拒否する（最後の admin の降格・退会を防ぐ）
--- 同時実行対策：スペースの行をロックしてから数えるため、同じスペースへの変更は順番に処理される。
--- ※ READ COMMITED (PostgreSQLの規定)を前提とする。REPEATABLE READ 以上では、
---   ロック取得後も古いスナップショットで数えるのため、この方法では防げない。
+-- Keep at least one active administrator. Lock the space before counting so
+-- concurrent member changes are serialized at READ COMMITTED.
 CREATE FUNCTION app.ensure_space_has_admin () returns trigger language plpgsql security definer
 SET
   search_path = pg_temp,
@@ -149,7 +111,7 @@ AFTER UPDATE OR DELETE ON app.space_members FOR EACH ROW WHEN (
 )
 EXECUTE FUNCTION app.ensure_space_has_admin ();
 
--- 更新者・更新日時を自動記録
+-- Record the tenant that updated an entry.
 CREATE FUNCTION app.set_entry_update_info () returns trigger language plpgsql AS $$
 BEGIN
   NEW.updated_by_tenant := app.get_current_tenant_id();
@@ -162,9 +124,8 @@ CREATE TRIGGER entries_set_updated_by_tenant
 BEFORE UPDATE ON app.entries FOR EACH ROW
 EXECUTE FUNCTION app.set_entry_update_info ();
 
--- ---------- 行レベルセキュリティ (RLS) ----------
--- ※ FORCE はかけない：所有者 app_owner (= SECURITY DEFINER 関数の実行者) は RLS をバイパスするため
--- アプリは必ず app_user ロールで接続すること。
+-- Row-level security. FORCE RLS is intentionally omitted so SECURITY DEFINER
+-- functions owned by app_owner can read policy source tables.
 ALTER TABLE app.spaces enable ROW level security;
 
 ALTER TABLE app.space_members enable ROW level security;
@@ -173,13 +134,13 @@ ALTER TABLE app.entries enable ROW level security;
 
 ALTER TABLE app.tenants enable ROW level security;
 
--- tenants: 名前解決用に参照のみ許可（必要に応じて絞る）
+-- Tenants are readable for name resolution.
 CREATE POLICY tenants_select ON app.tenants FOR
 SELECT
   USING (TRUE);
 
--- spaces: 指定権限を持つスペースのみ参照・更新を許可
--- created_by の条件はINSERT ... RETURNING を通すために必要（作成直後はまだメンバー行がない）
+-- The creator condition allows INSERT ... RETURNING before the trigger adds
+-- the creator membership.
 CREATE POLICY spaces_select ON app.spaces FOR
 SELECT
   USING (
@@ -218,8 +179,7 @@ WITH
     OR created_by = app.get_current_tenant_id ()
   );
 
--- space_members: 同じスペースのメンバー一覧は見える。変更は manage_members 権限を持つテナントのみ許可
--- 物理削除はさせない（status='left' で論理削除する）
+-- Members are changed through status updates rather than physical deletion.
 CREATE POLICY members_select ON app.space_members FOR
 SELECT
   USING (
@@ -306,8 +266,8 @@ WITH
     )
   );
 
--- 削除：作成者は常に可（メンバーである間）
---      それ以外は delete_any（全データ）または、delete_orphaned（孤立データのみ）の権限で可。
+-- Creators can delete while active. Administrators can delete according to
+-- either the delete_any or delete_orphaned permission.
 CREATE POLICY entries_delete ON app.entries FOR delete USING (
   space_id = ANY (
     ARRAY(
@@ -344,43 +304,43 @@ CREATE POLICY entries_delete ON app.entries FOR delete USING (
   )
 );
 
--- ---------- 権限付与（GRANT, 列レベル権限を含む) ----------
-GRANT usage ON schema app TO app_user;
+-- Grants, including column-level UPDATE grants.
+GRANT USAGE ON SCHEMA app TO app_runtime;
 
 GRANT
-EXECUTE ON function app.get_current_tenant_id () TO app_user;
+EXECUTE ON function app.get_current_tenant_id () TO app_runtime;
 
 GRANT
-EXECUTE ON function app.find_permitted_space_ids (TEXT) TO app_user;
-
-GRANT
-SELECT
-  ON app.tenants TO app_user;
+EXECUTE ON function app.find_permitted_space_ids (TEXT) TO app_runtime;
 
 GRANT
 SELECT
-,
-  insert ON app.spaces TO app_user;
-
-GRANT
-UPDATE (name) ON app.spaces TO app_user;
+  ON app.tenants TO app_runtime;
 
 GRANT
 SELECT
 ,
-  insert ON app.space_members TO app_user;
+  insert ON app.spaces TO app_runtime;
 
 GRANT
-UPDATE (role, status, updated_at) ON app.space_members TO app_user;
+UPDATE (name) ON app.spaces TO app_runtime;
+
+GRANT
+SELECT
+,
+  insert ON app.space_members TO app_runtime;
+
+GRANT
+UPDATE (role, status, updated_at) ON app.space_members TO app_runtime;
 
 GRANT
 SELECT
 ,
   insert,
-  delete ON app.entries TO app_user;
+  delete ON app.entries TO app_runtime;
 
--- space_id/ created_by_tenant は変更させない
+-- Protect the columns used for authorization decisions.
 GRANT
-UPDATE (title, payload) ON app.entries TO app_user;
+UPDATE (title, payload) ON app.entries TO app_runtime;
 
 RESET ROLE;

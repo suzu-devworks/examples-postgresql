@@ -1,24 +1,12 @@
--- 動的確認シナリオ（psql で実行）
--- テナントの登録（管理者作業なので所有者で実行）
-SET ROLE app_owner;
-
-INSERT INTO
-  app.tenants (id, name)
-VALUES
-  ('aaaaaaaa-0000-0000-0000-000000000000', 'A'),
-  ('bbbbbbbb-0000-0000-0000-000000000000', 'B'),
-  ('cccccccc-0000-0000-0000-000000000000', 'C'),
-  ('dddddddd-0000-0000-0000-000000000000', 'D');
-
-RESET ROLE;
-
-SET ROLE app_user;
+-- Run as a database administrator after 03_seed.sql.
+-- Some scenarios intentionally produce SQL permission errors.
+SET ROLE app_runtime;
 
 -- 1) Aがスペースを作成（作成者は自動で admin ロールのメンバーになる）し、b=editor, c=viewer を追加
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
+  local app.tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
 
 INSERT INTO
   app.spaces (id, name)
@@ -42,7 +30,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
+  local app.tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
 
 SELECT
   'B select ' AS t,
@@ -73,7 +61,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
+  local app.tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
 
 -- error（権限違反）
 UPDATE app.entries
@@ -87,7 +75,7 @@ ROLLBACK;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
+  local app.tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
 
 -- error（権限違反）
 UPDATE app.entries
@@ -102,7 +90,7 @@ ROLLBACK;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
+  local app.tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
 
 INSERT INTO
   app.space_members (space_id, tenant_id, role)
@@ -114,7 +102,7 @@ ROLLBACK;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
+  local app.tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
 
 DELETE FROM app.space_members
 WHERE
@@ -127,7 +115,7 @@ ROLLBACK;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'cccccccc-0000-0000-0000-000000000000';
+  local app.tenant_id = 'cccccccc-0000-0000-0000-000000000000';
 
 SELECT
   'C select ' AS t,
@@ -153,7 +141,7 @@ ROLLBACK;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'dddddddd-0000-0000-0000-000000000000';
+  local app.tenant_id = 'dddddddd-0000-0000-0000-000000000000';
 
 SELECT
   'D spaces ' AS t,
@@ -186,7 +174,7 @@ FROM
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
+  local app.tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
 
 SELECT
   'A before delete ' AS t,
@@ -213,7 +201,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
+  local app.tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
 
 -- 1件（更新される）
 UPDATE app.space_members
@@ -228,7 +216,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'cccccccc-0000-0000-0000-000000000000';
+  local app.tenant_id = 'cccccccc-0000-0000-0000-000000000000';
 
 SELECT
   'C after left' AS t,
@@ -242,7 +230,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
+  local app.tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
 
 -- error（最後の admin は脱退できない）
 UPDATE app.space_members
@@ -257,7 +245,7 @@ ROLLBACK;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
+  local app.tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
 
 INSERT INTO
   app.entries (id, space_id, title)
@@ -277,7 +265,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'cccccccc-0000-0000-0000-000000000000';
+  local app.tenant_id = 'cccccccc-0000-0000-0000-000000000000';
 
 INSERT INTO
   app.entries (id, space_id, title)
@@ -290,7 +278,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
+  local app.tenant_id = 'aaaaaaaa-0000-0000-0000-000000000000';
 
 -- 1件（更新される）
 UPDATE app.space_members
@@ -313,7 +301,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'cccccccc-0000-0000-0000-000000000000';
+  local app.tenant_id = 'cccccccc-0000-0000-0000-000000000000';
 
 -- C(editor)： 0件（削除されない）
 DELETE FROM app.entries
@@ -325,7 +313,7 @@ COMMIT;
 BEGIN;
 
 SET
-  local app.current_tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
+  local app.tenant_id = 'bbbbbbbb-0000-0000-0000-000000000000';
 
 -- B(admin)： 作成者Cが在籍中なので0件（削除されない）
 DELETE FROM app.entries
@@ -338,3 +326,10 @@ WHERE
   id = 'e0000004-0000-0000-0000-000000000000';
 
 COMMIT;
+
+RESET ROLE;
+
+-- Leave only the seed data so the verification script can be rerun.
+TRUNCATE TABLE app.entries,
+app.space_members,
+app.spaces RESTART IDENTITY;
