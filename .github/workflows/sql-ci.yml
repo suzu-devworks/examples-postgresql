@@ -2,9 +2,15 @@ name: CI
 
 on:
   pull_request:
+    paths:
+      - examples/**
+      - scripts/run-ci-checks.sh
   push:
     branches:
       - main
+    paths:
+      - examples/**
+      - scripts/run-ci-checks.sh
   workflow_dispatch:
 
 permissions: {}
