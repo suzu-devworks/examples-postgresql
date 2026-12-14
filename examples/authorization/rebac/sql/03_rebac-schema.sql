@@ -1,29 +1,8 @@
--- Run as a database administrator after 01_role.sql.
-CREATE SCHEMA app AUTHORIZATION app_owner;
-REVOKE ALL ON SCHEMA app FROM PUBLIC;
-GRANT USAGE ON SCHEMA app TO app_runtime;
-
+-- Run as a database administrator after
+-- 02_tenant-isolation-schema.sql.
 SET ROLE app_owner;
 
--- The application sets the authenticated tenant at transaction start.
--- A missing context returns NULL and denies access through every policy.
-CREATE FUNCTION app.get_current_tenant_id()
-  RETURNS UUID
-  LANGUAGE sql
-  STABLE
-  AS $$
-  SELECT
-    nullif(CURRENT_SETTING('app.tenant_id', TRUE), '')::UUID;
-$$;
-
-REVOKE ALL ON FUNCTION app.get_current_tenant_id() FROM PUBLIC;
-
 -- Tables
-CREATE TABLE app.tenants(
-  id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(),
-  name TEXT NOT NULL
-);
-
 CREATE TABLE app.spaces(
   id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(),
   name TEXT NOT NULL,
@@ -158,8 +137,9 @@ CREATE TRIGGER entries_set_updated_by_tenant
   FOR EACH ROW
   EXECUTE FUNCTION app.set_entry_update_info();
 
--- Row-level security. FORCE RLS is intentionally omitted so SECURITY DEFINER
--- functions owned by app_owner can read policy source tables.
+-- Row-level security. The tables from the tenant-isolation schema are retained.
+-- FORCE RLS is intentionally omitted so SECURITY DEFINER functions owned by
+-- app_owner can read policy source tables.
 ALTER TABLE app.spaces ENABLE ROW LEVEL SECURITY;
 ALTER TABLE app.space_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE app.entries ENABLE ROW LEVEL SECURITY;
@@ -264,9 +244,6 @@ CREATE POLICY entries_delete ON app.entries
                   AND m.status = 'active'))));
 
 -- Grants, including column-level UPDATE grants.
-GRANT USAGE ON SCHEMA app TO app_runtime;
-
-GRANT EXECUTE ON FUNCTION app.get_current_tenant_id() TO app_runtime;
 GRANT EXECUTE ON FUNCTION app.find_permitted_space_ids(TEXT) TO app_runtime;
 
 GRANT SELECT ON app.tenants TO app_runtime;

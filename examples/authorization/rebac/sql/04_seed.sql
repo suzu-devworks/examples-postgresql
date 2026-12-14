@@ -1,4 +1,4 @@
--- Run once as a database administrator after 02_rebac-schema.sql.
+-- Run once as a database administrator after 03_rebac-schema.sql.
 
 INSERT INTO app.tenants(id, name)
 VALUES

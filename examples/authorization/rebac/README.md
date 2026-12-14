@@ -4,6 +4,11 @@
 
 結論として、**ReBAC（関係ベースアクセス制御）**の基本形である「親オブジェクトによる権限継承」**を、PostgreSQLの行レベルセキュリティ（RLS）で実装する方法を採用候補とします。
 
+このサンプルは、[テナント分離のサンプル](../tenant-isolation/README.md)で定義する
+DB ロール、`app` スキーマ、`tenants` テーブル、現在のテナントを取得する関数を前提とします。
+ReBAC の実行スクリプトでは、共通の `02_tenant-isolation-schema.sql` を先に実行し、
+その後に ReBAC 固有のスキーマを追加します。
+
 ## 用語について
 
 本資料では「ロール」という言葉が２つの意味で出てくるため、区別して表記します。
@@ -96,19 +101,20 @@ CがデータXを参照できるかは、「XはスペースSに属する→Cは
 
 ## PostgreSQL での実装
 
-以下は、[`02_rebac-schema.sql`](./sql/02_rebac-schema.sql) の解説。
+以下は、[`03_rebac-schema.sql`](./sql/03_rebac-schema.sql) の解説。
 
 SQL ファイルは実行順が分かるように、次のように分割しています。
 
 | ファイル | 内容 |
 |---|---|
 | [`01_role.sql`](./sql/01_role.sql) | 共通の `app_owner`、`app_runtime` DB ロール |
-| [`02_rebac-schema.sql`](./sql/02_rebac-schema.sql) | スキーマ、テーブル、関数、トリガー、RLS、GRANT |
-| [`03_seed.sql`](./sql/03_seed.sql) | テナントとロール権限の初期データ |
-| [`04_tests.sql`](./sql/04_tests.sql) | 操作ごとの動作確認シナリオ |
+| [`02_tenant-isolation-schema.sql`](./sql/02_tenant-isolation-schema.sql) | 共通スキーマ、`tenants`、接続コンテキスト関数 |
+| [`03_rebac-schema.sql`](./sql/03_rebac-schema.sql) | ReBAC のテーブル、関数、トリガー、RLS、GRANT |
+| [`04_seed.sql`](./sql/04_seed.sql) | テナントとロール権限の初期データ |
+| [`05_tests.sql`](./sql/05_tests.sql) | 操作ごとの動作確認シナリオ |
 
-`01_role.sql` は
-[テナント分離のサンプル](../tenant-isolation/README.md)で管理する DB ロール定義へのシンボリックリンクです。
+`01_role.sql` と `02_tenant-isolation-schema.sql` は
+[テナント分離のサンプル](../tenant-isolation/README.md)で管理する定義へのシンボリックリンクです。
 共通ロールの定義を重複させず、認可サンプル間で同じ内容を使用します。
 
 ### DB ロールの構成
@@ -357,7 +363,7 @@ adminが２人いて、同時に互いを降格させると、それぞれのト
 
 ### 動作確認結果
 
-[`04_tests.sql`](./sql/04_tests.sql) を実行した結果を示す。すべて想定どおりです。
+[`05_tests.sql`](./sql/05_tests.sql) を実行した結果を示す。すべて想定どおりです。
 
 | # | 操作 | 結果 |
 |---|---|---|
@@ -391,9 +397,9 @@ adminが２人いて、同時に互いを降格させると、それぞれのト
 接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
 スクリプトは既存の `demo_authz_rebac` を削除してから再作成します。
 
-`01_role.sql` はテナント分離のファイルへのシンボリックリンクです。
-`04_tests.sql` は確認後に `entries`、`space_members`、`spaces` のテストデータを削除し、
-`03_seed.sql` の初期データを残します。
+`01_role.sql` と `02_tenant-isolation-schema.sql` はテナント分離のファイルへのシンボリックリンクです。
+`05_tests.sql` は確認後に `entries`、`space_members`、`spaces` のテストデータを削除し、
+`04_seed.sql` の初期データを残します。
 
 ### 拡張の方向性
 

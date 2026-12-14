@@ -1,0 +1,1 @@
+../../tenant-isolation/sql/02_tenant-isolation-schema.sql

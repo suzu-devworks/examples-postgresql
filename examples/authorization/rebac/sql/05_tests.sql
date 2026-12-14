@@ -1,4 +1,4 @@
--- Run as a database administrator after 03_seed.sql.
+-- Run as a database administrator after 04_seed.sql.
 -- Some scenarios intentionally produce SQL permission errors.
 SET ROLE app_runtime;
 
