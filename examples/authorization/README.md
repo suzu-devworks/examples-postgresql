@@ -6,7 +6,7 @@ It includes design notes and sample implementations for each pattern below.
 | Pattern | Description | Status |
 |---|---|---|
 | [Tenant Isolation](./tenant-isolation/README.md) | Isolates data by tenant | SQL examples available |
-| [Tenant RBAC](./tenant-rbac/README.md) | Combines tenant isolation with role-based permissions | SQL examples are being cleaned up |
+| [Tenant RBAC](./tenant-rbac/README.md) | Combines tenant isolation with role-based permissions | SQL examples available |
 | [Cross-Tenant Sharing](./tenant-shared/README.md) | Shares selected data with other tenants | SQL examples available |
 | [ReBAC](./rebac/README.md) | Explores relationship-based access control | SQL examples available |
 
