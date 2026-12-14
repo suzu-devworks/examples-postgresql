@@ -1,69 +1,78 @@
-# PostgreSQL RLS を使った認可パターン
+# Authorization Patterns with PostgreSQL RLS
 
-PostgreSQL の行レベルセキュリティ（Row-Level Security, RLS）を活用したアクセス制御を検討します。
-次の各パターンをどう実現するか検討した内容とサンプル実装をまとめています。
+This directory explores access control with PostgreSQL Row-Level Security (RLS).
+It includes design notes and sample implementations for each pattern below.
 
-| パターン | 内容 | 状況 |
+| Pattern | Description | Status |
 |---|---|---|
-| [テナント分離](./tenant-isolation/README.md) | テナントごとにデータを分離する | SQL 例あり |
-| [テナント内 RBAC](./tenant-rbac/README.md) | テナント分離にロールベースの操作権限を組み合わせる | 旧 SQL 例を整理中 |
-| [テナント間共有](./tenant-shared/README.md) | 特定のデータを他テナントと共有する | SQL 例あり |
-| [ReBAC](./rebac/README.md) | 関係に基づくアクセス制御を検討する | SQL 例あり |
+| [Tenant Isolation](./tenant-isolation/README.md) | Isolates data by tenant | SQL examples available |
+| [Tenant RBAC](./tenant-rbac/README.md) | Combines tenant isolation with role-based permissions | SQL examples are being cleaned up |
+| [Cross-Tenant Sharing](./tenant-shared/README.md) | Shares selected data with other tenants | SQL examples available |
+| [ReBAC](./rebac/README.md) | Explores relationship-based access control | SQL examples available |
 
-## 基本方針
+## Basic Approach
 
-前提として、Web アプリケーションが共通の DB ロールで接続し、コネクションプールを利用する構成を想定しています。
-アプリの接続ユーザーごとに PostgreSQL のロール（`CREATE ROLE`）を作成する方式は取りません。
-ユーザー数に比例してロールが増えて運用が重くなり、コネクションプールと相性が悪いためです。
+These examples assume that a web application connects through a shared database role
+and uses a connection pool. They do not create one PostgreSQL role (`CREATE ROLE`)
+for each application user. That approach increases the number of roles with the user
+count, adds operational overhead, and does not work well with connection pooling.
 
-代わりに、次の構成をとります。
+Instead, use the following approach:
 
-1. アプリは共通の DB ロールで接続します。
-2. トランザクションごとに、必要なユーザー ID やテナント ID をセッション変数で渡します。
-3. RLS ポリシーが、セッション変数を使ってテナント境界を判定します。
-4. アプリ側のロール・権限を DB でも判定するかは、守るべき境界と運用コストに応じて選択します。
+1. The application connects through a shared database role.
+2. It passes the required user and tenant IDs as session variables for each transaction.
+3. RLS policies use those session variables to determine tenant boundaries.
+4. Whether the database also evaluates application roles and permissions depends on
+   the boundary to protect and the operational cost.
 
-## 認可の責務と採用判断
+## Authorization Responsibilities and Design Decisions
 
-アプリケーション固有のロールをテーブルに保存しつつ、認可判断をアプリケーションだけで行う構成は一般的です。
-たとえば、API の実行可否、画面表示、承認フロー、状態遷移などの業務ルールは、
-アプリケーション側で判定する方が変更しやすい場合があります。
+It is common to store application-specific roles in tables while making authorization
+decisions only in the application. For example, business rules for API execution,
+screen visibility, approval flows, and state transitions may be easier to change when
+the application evaluates them.
 
-これらを DB でも強制すると、認可ロジックを別の SQL 経路やアプリケーションの不具合から守れる一方で、
-次のコストが発生します。
+Enforcing those rules in the database can protect authorization logic from alternate
+SQL paths and application defects, but it also introduces the following costs:
 
-- ロール・権限データ、判定関数、RLS ポリシーの保守
-- アプリケーションの判定と DB の判定を一致させるための二重管理
-- 業務ルール変更時のデータ移行、ポリシー変更、回帰テスト
-- セッションコンテキストを正しく設定する仕組みと、その漏れを検出するテスト
-- 複雑な判定を RLS で実行する場合の性能確認
+- Maintaining role and permission data, decision functions, and RLS policies
+- Managing duplicate rules so application and database decisions remain consistent
+- Migrating data, changing policies, and running regression tests when business rules change
+- Implementing correct session-context setup and tests that detect missing context
+- Checking performance when complex decisions run in RLS
 
-DB とアプリケーションへ同じ細かい業務ルールを重複させるよりも、責務を分けた方が保守しやすい場合もあります。
-次のような境界を基準にします。
+Separating responsibilities can be easier to maintain than duplicating the same
+detailed business rules in the database and application. Use the following
+boundaries as a guide:
 
-| 境界 | 主な判定場所 | 理由 |
+| Boundary | Primary Decision Point | Reason |
 | --- | --- | --- |
-| テナント分離 | DB | どの SQL 経路でも他テナントのデータを参照・変更させない重要な不変条件だから |
-| テーブルやコマンドへの基本権限 | DB | `GRANT` / `REVOKE` で明示でき、変更頻度が比較的低いから |
-| 所有者や安定した CRUD 権限 | DB とアプリケーション | DB では最終防御、アプリケーションでは早期判定と利用者向けの応答を担当するから |
-| 画面表示、承認フロー、複雑な状態遷移 | アプリケーション | 業務ルールに密接で、変更頻度が高くなりやすいから |
+| Tenant isolation | Database | It is a critical invariant: no SQL path should read or modify another tenant's data. |
+| Basic table and command permissions | Database | They can be declared with `GRANT` and `REVOKE` and change relatively infrequently. |
+| Ownership and stable CRUD permissions | Database and application | The database provides final defense; the application evaluates earlier and returns useful responses. |
+| Screen visibility, approval flows, and complex state transitions | Application | These rules are close to the business domain and tend to change frequently. |
 
-このように、DB に置くのは変更頻度が低く、侵害時の影響が大きい境界を優先すると考えやすくなります。
-特に、複数のアプリケーションや管理処理が同じテーブルへアクセスする場合、DB 側の最終防御には価値があります。
-一方、信頼できるアプリケーションだけがデータを操作し、アクセス経路が十分に限定されている場合は、
-アプリケーションだけの判定で運用できるかも含めて比較します。
+This favors placing stable, high-impact boundaries in the database. Database-level
+defense is especially useful when multiple applications or administrative processes
+access the same tables. If only trusted applications modify the data and access paths
+are tightly controlled, also consider application-only evaluation.
 
-このリポジトリのテナント内 RBAC は、ロール・権限を DB でも強制できる選択肢を学ぶためのサンプルです。
-すべての RBAC ルールを RLS へ移すことを推奨するものではありません。
+The tenant RBAC example demonstrates how roles and permissions can also be enforced
+in the database. It does not recommend moving every RBAC rule into RLS.
 
-## 注意点
+## Notes
 
-- RLS を迂回するロール：スーパーユーザー、`BYPASSRLS` を持つロール、テーブル所有者（`FORCE ROW LEVEL SECURITY` なしの場合）。
-  アプリの接続にはこれらを使いません。
-- セッション変数の信頼：アプリ用ロールで任意の SQL を実行できる場合、`app.user_id` などの値を書き換えられます。
-  RLS はアプリケーションが正しい値を渡すことを前提とした多層防御であり、アプリの認可チェックの代わりではありません。
-  より強固にするには、検証済み JWT のクレームを信頼できる仕組みから読み取る方法もあります。
-- 列単位の制御：RLS は行単位の制御です。列ごとのアクセス制御には、`GRANT` / `REVOKE` による列単位の権限設定を使います。
-- ポリシーの結合：`PERMISSIVE`（デフォルト）は OR、`RESTRICTIVE` は AND で結合されます。
-  適用される `PERMISSIVE` ポリシーのうち少なくとも 1 つと、すべての `RESTRICTIVE` ポリシーを満たす必要があります。
-  必須条件は `RESTRICTIVE` ポリシーに記述します。
+- Roles that bypass RLS: superusers, roles with `BYPASSRLS`, and table owners
+  when `FORCE ROW LEVEL SECURITY` is not set. Do not use these roles for
+  application connections.
+- Trust in session variables: if the application role can execute arbitrary SQL,
+  values such as `app.user_id` can be changed. RLS is a layer of defense that assumes
+  the application provides correct values; it does not replace application
+  authorization checks. A stronger approach can read verified JWT claims from a
+  trusted mechanism.
+- Column-level control: RLS controls rows. Use column privileges with `GRANT` and
+  `REVOKE` to control access to individual columns.
+- Policy combination: `PERMISSIVE` policies (the default) are combined with OR, and
+  `RESTRICTIVE` policies are combined with AND. At least one applicable
+  `PERMISSIVE` policy and every applicable `RESTRICTIVE` policy must pass.
+  Define mandatory conditions in `RESTRICTIVE` policies.

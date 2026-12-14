@@ -1,177 +1,206 @@
-# テナント間データ共有の認可設計
+# Authorization Design for Cross-Tenant Data Sharing
 
-複数のテナントがデータを相互に作成・参照・更新しあうシステムにおいて、PostgreSQLでアクセス制御をどう設計するかを検討した内容をまとめています。
+This document examines how to design PostgreSQL access control for a system in which multiple tenants create, read, and
+update one another's data.
 
-結論として、**ReBAC（関係ベースアクセス制御）**の基本形である「親オブジェクトによる権限継承」**を、PostgreSQLの行レベルセキュリティ（RLS）で実装する方法を採用候補とします。
+As the proposed approach, it uses **PostgreSQL row-level security (RLS)** to implement the basic ReBAC
+(relationship-based access control) pattern of **permission inheritance from a parent object**.
 
-このサンプルは、[テナント分離のサンプル](../tenant-isolation/README.md)で定義する
-DB ロール、`app` スキーマ、`tenants` テーブル、現在のテナントを取得する関数を前提とします。
-ReBAC の実行スクリプトでは、共通の `02_tenant-isolation-schema.sql` を先に実行し、
-その後に ReBAC 固有のスキーマを追加します。
+This example assumes the database roles, `app` schema, `tenants` table, and function for retrieving the current tenant
+defined in the
+[tenant-isolation example](../tenant-isolation/README.md).
+The ReBAC setup scripts first run the shared `02_tenant-isolation-schema.sql`, then add the
+ReBAC-specific schema.
 
-## 用語について
+## Terminology
 
-本資料では「ロール」という言葉が２つの意味で出てくるため、区別して表記します。
+This document uses "role" in two different senses, distinguished as follows:
 
-|表記|意味|
-|---|---|
-|DBロール| `app_owner`、`app_runtime` など、PostgreSQL の `CREATE ROLE` で作成するデータベース接続用のロール|
-|アプリロール|テナントがスペースに対して持つ権限を表すロール（ `admin`、`editor`、`viewer` ）|
+| Term | Meaning |
+| --- | --- |
+| Database role | A role used to connect to the database and created by PostgreSQL's `CREATE ROLE`, such as `app_owner` or `app_runtime` |
+| Application role | A role representing the permissions that a tenant has for a space (`admin`, `editor`, or `viewer`) |
 
-ここではテナント間のデータ共有する単位について「スペース( Space )」と呼びます。
-これは、Slack や Google Chat のようなコミュニケーションツールにおけるチャンネルやスペースをイメージしています。
+In this document, a unit for sharing data between tenants is called a **space**.
+It is analogous to a channel or space in a communication tool such as Slack or Google Chat.
 
-「コントラクト( Contract )」、「コラボレーション( Collaboration )」、「エクスチェンジ( Exchange )」など、「スペース」に変わる用語も検討しましたが、どれも特定の用途を連想させるため、本資料では「スペース」と呼ぶことにします。
+Terms such as "Contract," "Collaboration," and "Exchange" were considered as alternatives to "space," but each suggests
+a particular use case. This document therefore uses the more general term "space."
 
-## 背景と要件
+## Background and Requirements
 
-データ連携のようなシステムで、テナントAがgclテナントBに対してデータの作成・参照・更新・削除を行う。要件は次の通り。
+In a system such as a data integration platform, tenant A must be able to create, read, update, and delete data shared
+with tenant B. The requirements are as follows:
 
-|テナント|許可する操作|
-|---|---|
-|テナントA（作成者）|作成・参照・更新・削除|
-|テナントB（連携先）|作成・参照・更新（削除は不可）|
-|テナントC（追加の共有先）|参照のみ|
-|テナントD（無関係）|**全て不可**。データの存在も推測できないこと|
+| Tenant | Allowed operations |
+| --- | --- |
+| Tenant A (creator) | Create, read, update, and delete |
+| Tenant B (integration partner) | Create, read, and update (not delete) |
+| Tenant C (additional sharing recipient) | Read only |
+| Tenant D (unrelated) | **No operations allowed.** It must not even be able to infer that the data exists. |
 
-削除は作成したテナントのみ、どのテナントになにを許すかはデータごとに異なりうる。
+Only the tenant that created the data may delete it, and the permissions granted to each tenant can vary by data item.
 
-## テナント ID による RLS の限界
+## Limitations of RLS by Tenant ID
 
-マルチテナントの一般的なRLSは、各行に `tenant_id` を持たせ、`tenant_id = 現在のテナント` で行を絞る。これは
-「１行は１テナントに属し、他テナントは共有しない」ことが前提で、１件のデータを複数テナントが異なる権限で扱う今回の要件は表現できない。
+A common RLS design for multi-tenant systems stores a `tenant_id` on each row and filters rows with
+`tenant_id = current tenant`.
+This assumes that one row belongs to one tenant and is not shared with other tenants, so it cannot represent the current
+requirement, in which multiple tenants access one data item with different permissions.
 
-原因は、所有者（だれが作成したか）とアクセス権（誰が何をできるか）が同じ `tenant_id` で表現されていること。この２つを分離するのが設計の出発点である。
+The underlying problem is that ownership (who created the item) and access permissions (who can do what) are represented
+by the same `tenant_id`. Separating these two concepts is the starting point of this design.
 
-## 検討した方式
+## Approaches Considered
 
-|方式|概要|評価|
-|---|---|---|
-|オブジェクト単位のACL| データ１件ごとに、許可するテナントと操作を別テーブル（アクセス制御リスト）で持つ| ACLの行数がデータ件数×共有先数に比例する。共有先の追加・削除が全件の更新になる。**不採用**|
-|配列型の列にACLを持つ|行に readers uuid[]などを持たせる。|更新の競合、監査の難しさ。**不採用**|
-|**ReBAC（親オブジェクトによる権限継承）をRLSで実装**|データを親オブジェクト（スペース）に所属させ、テナントはスペースに対するアプリケーションロールを持つ。データの権限はスペースから継承する|権限がスペース数×メンバー数で済むPostgreSQLだけで完結する **採用候補**|
-|ReBACを外部の認可サービスで実装|Zanzibar型の認可サービス(OpenFGA、SpiceDBなど)に判定を委ねる|関係が複雑・大規模な場合向け。現時点では**不要**、将来の選択肢として「参考：外部の認可サービスによるReBAC」に記載|
+| Approach | Summary | Assessment |
+| --- | --- | --- |
+| Per-object ACL | Store the tenants and operations allowed for each data item in a separate access-control-list table | The number of ACL rows grows with the number of data items multiplied by sharing recipients. Adding or removing a recipient requires updating every affected item. **Rejected** |
+| ACL in an array column | Store values such as `readers uuid[]` on each row | Update conflicts and difficult auditing. **Rejected** |
+| **ReBAC through RLS permission inheritance from a parent object** | Assign data to a parent object (space), assign tenants application roles for the space, and inherit data permissions from the space | The number of permission records depends on spaces multiplied by members, and the implementation stays entirely within PostgreSQL. **Proposed approach** |
+| ReBAC through an external authorization service | Delegate decisions to a Zanzibar-style authorization service such as OpenFGA or SpiceDB | Suitable for complex, large-scale relationships. **Not currently needed.** Retained as a future option in "Reference: ReBAC Through an External Authorization Service." |
 
-## 設計の考え方
+## Design Rationale
 
-### 権限を「関係」から導く（ReBAC）
+### Deriving Permissions from Relationships (ReBAC)
 
-RBAC（ロールベースのアクセス制御）では、ユーザーにロールを割り当て、ロールに権限を割り当てる。
-標準のRBACではロールは特定のデータに結びつかないため、「BはA社との連携では編集できるが、E社との連携では参照のみ」を直接表現できない。
+In RBAC (role-based access control), roles are assigned to users and permissions are assigned to roles.
+In standard RBAC, a role is not tied to particular data, so it cannot directly express a requirement such as "B may edit
+in its relationship with company A, but may only read in its relationship with company E."
 
-ReBAC（関係ベースのアクセス制御）では、権限を**主体と対照の間の関係**から導く。
-本設計では、テナント（主体）とスペース（対照）の関係を次のように記録する。
+In ReBAC (relationship-based access control), permissions are derived from the **relationship between a subject and an
+object**.
+This design records the relationship between a tenant (subject) and a space (object) as follows:
 
-``` text
+```text
 space_members
-  space_id        tenant_id     role(アプリケーションロール)
-  A-B連携スペース   A             admin
-  A-B連携スペース   B             editor
-  A-B連携スペース   C             viewer
-  E-B連携スペース   E             admin
-  E-B連携スペース   B             viewer
+  space_id          tenant_id  role (application role)
+  A-B integration space  A          admin
+  A-B integration space  B          editor
+  A-B integration space  C          viewer
+  E-B integration space  E          admin
+  E-B integration space  B          viewer
 ```
 
-Bは「A-B連携スペースに対しては `editor` 」、「E-B連携スペースに対しては `viewer` 」という、対照ごとに異なる関係を持てる。
-Dはどのスペースとも関係を持たないので、なにも見えない。
+B can have different relationships with different objects: `editor` for the A-B integration space and `viewer` for the
+E-B integration space.
+D has no relationship with any space, so it can see nothing.
 
-なお、テナントとスペースの関係だけを見れば、これはロールの割り当て範囲をリソースに限定したRBACとも説明できる（実務では「スコープ付きのロール割り当て」などと呼ばれる。（例：Azure RBACのスコープ）。本設計をReBACと呼ぶのは、「親オブジェクトによる権限継承」にある対象同士の関係による権限継承を含むためである。
+Looking only at the relationship between a tenant and a space, this could also be described as RBAC with role
+assignments scoped to a resource (commonly called "scoped role assignment" in practice, as with Azure RBAC scopes). This
+design is called ReBAC because it includes permission inheritance through relationships between objects under the
+"permission inheritance from a parent object" pattern.
 
-### 親オブジェクトによる権限継承
+### Permission Inheritance from a Parent Object
 
-権限はスペース（親オブジェクト）にだけ付与し、データ（子オブジェクト）は「どのスペースに属するか」だけを持つ。
-CがデータXを参照できるかは、「XはスペースSに属する→CはSのviewer→参照できる」と、親子関係を辿って判定できる。
+Permissions are granted only to a space (the parent object). Each data item (child object) stores only the space to
+which it belongs.
+To determine whether C may read data item X, the system follows the parent-child relationship: X belongs to space S, C
+is a viewer of S, and therefore C may read X.
 
-これはReBACの典型的なパターンで、Google Drive の「フォルダに共有すると中のファイルも見える」と同じ環境である。
+This is a typical ReBAC pattern, analogous to Google Drive, where sharing a folder also makes the files inside it
+available.
 
-この方法の利点は次の通り。
+This approach has the following advantages:
 
-- データを産駒製しても、権限の設定は不要（スペースに属させた時点で決まる）
-- Cをスペースのメンバーに追加すれば、既存・今後のデータすべてが一度に参照可能になる
-- Cをメンバーから外せば、一度にすべての参照不可になり、取り消し漏れが起きない
-- 権限情報の量がデータ件数に比例しないため、RLSの性能を保ちやすい
+- No additional permission configuration is needed when data is created; permission is determined as soon as the data is
+  assigned to a space.
+- Adding C as a space member makes all existing and future data in the space readable at once.
+- Removing C as a member makes all data in the space inaccessible at once, preventing incomplete revocation.
+- The amount of permission metadata does not grow with the number of data items, making it easier to preserve RLS
+  performance.
 
-継承の例外は、こオブジェクト側の属性で判定する。今回の「削除は作成者のみ」は、参照・更新はスペースから継承しつつ、削除だけはデータの `created_by_tenant()` （所有者）で判定している。
+Exceptions to inheritance are determined by attributes of the child object. In this example, read and update permissions
+are inherited from the space, while deletion is determined only by the data item's `created_by_tenant` (owner) because
+the requirement says that only the creator may delete it.
 
-### 認可判定の一元化（PDP）
+### Centralizing Authorization Decisions (PDP)
 
-認可の判定を行う箇所をPDP(Policy Decision Point、ポリシー判定点)と呼ぶ。
-本設計では、PDPを関数 `app.find_permitted_space_ids()` の１か所に集約し、すべてのRLSポリシーがこの関数だけを使って判定する。
-判定ロジックを変更・拡張するときは、この関数の中だけを変えれば良い。
+The location at which an authorization decision is made is called the PDP (Policy Decision Point).
+This design centralizes the PDP in the single function `app.find_permitted_space_ids()`, and every RLS policy uses that
+function for its decision.
+When the decision logic must be changed or extended, only this function needs to be modified.
 
-## PostgreSQL での実装
+## Implementation in PostgreSQL
 
-以下は、[`03_rebac-schema.sql`](./sql/03_rebac-schema.sql) の解説。
+The following explains [`03_rebac-schema.sql`](./sql/03_rebac-schema.sql).
 
-SQL ファイルは実行順が分かるように、次のように分割しています。
+The SQL files are split in execution order as follows:
 
-| ファイル | 内容 |
-|---|---|
-| [`01_role.sql`](./sql/01_role.sql) | 共通の `app_owner`、`app_runtime` DB ロール |
-| [`02_tenant-isolation-schema.sql`](./sql/02_tenant-isolation-schema.sql) | 共通スキーマ、`tenants`、接続コンテキスト関数 |
-| [`03_rebac-schema.sql`](./sql/03_rebac-schema.sql) | ReBAC のテーブル、関数、トリガー、RLS、GRANT |
-| [`04_seed.sql`](./sql/04_seed.sql) | テナントとロール権限の初期データ |
-| [`05_tests.sql`](./sql/05_tests.sql) | 操作ごとの動作確認シナリオ |
+| File | Contents |
+| --- | --- |
+| [`01_role.sql`](./sql/01_role.sql) | Shared `app_owner` and `app_runtime` database roles |
+| [`02_tenant-isolation-schema.sql`](./sql/02_tenant-isolation-schema.sql) | Shared schema, `tenants`, and connection-context functions |
+| [`03_rebac-schema.sql`](./sql/03_rebac-schema.sql) | ReBAC tables, functions, triggers, RLS, and GRANTs |
+| [`04_seed.sql`](./sql/04_seed.sql) | Initial tenants and role permissions |
+| [`05_tests.sql`](./sql/05_tests.sql) | Behavior-verification scenarios by operation |
 
-`01_role.sql` と `02_tenant-isolation-schema.sql` は
-[テナント分離のサンプル](../tenant-isolation/README.md)で管理する定義へのシンボリックリンクです。
-共通ロールの定義を重複させず、認可サンプル間で同じ内容を使用します。
+`01_role.sql` and `02_tenant-isolation-schema.sql` are symbolic links to definitions managed by the
+[tenant-isolation example](../tenant-isolation/README.md).
+This avoids duplicating the shared role definitions and uses the same content across authorization examples.
 
-### DB ロールの構成
+### Database Role Configuration
 
-|DBロール|用途|RLS|
-|--|--|--|
-| `app_owner` |テーブル・関数の所有者。マイグレーション用。ログイン不可。`SECURITY DEFINER` 関数の実行者|テーブル所湯社のため**運用されない**|
-| `app_runtime` |アプリケーションから接続する DB ロール|**必ず適用される**|
+| Database role | Purpose | RLS |
+| --- | --- | --- |
+| `app_owner` | Owner of tables and functions. Used for migrations. Cannot log in. Executes `SECURITY DEFINER` functions. | **Not applied** because this role owns the tables |
+| `app_runtime` | Database role used by the application to connect | **Always applied** |
 
-`FORCE ROW LEVEL SECURITY` は設定していない。
-PDP関数を `SECURITY DEFINER` （関数所有者の権限で実行）にして、所有者が `space_members` をRLSなしで参照できることを前提にしているためである。
-その代わり、**アプリケーションは  `app_owner` やスーパーユーザーで接続してはならない。**
+`FORCE ROW LEVEL SECURITY` is not configured.
+This is because the PDP function uses `SECURITY DEFINER` (it runs with the privileges of the function owner), allowing
+the owner to read `space_members` without RLS.
+Therefore, **the application must not connect as `app_owner` or as a superuser.**
 
-### データモデル
+### Data Model
 
-|テーブル|役割|
-|--|--|
-| `tenants` |テナント|
-| `spaces` |スペース（親オブジェクト）。created_by は作成したテナント|
-| `space_members`|スペースとテナントの関係（アプリケーションロール）と状態（`status`: `invited` /`active` /`left` ）|
-| `role_permissions` |アプリケーションロールと権限の対応表|
-| `entries` |業務データ（子オブジェクト）。`space_id` は所属するスペース、`created_by_tenant` は作成したテナントを持つ|
+| Table | Role |
+| --- | --- |
+| `tenants` | Tenants |
+| `spaces` | Spaces (parent objects). `created_by` identifies the tenant that created the space. |
+| `space_members` | Relationships (application roles) between spaces and tenants, and membership state (`status`: `invited` / `active` / `left`) |
+| `role_permissions` | Mapping between application roles and permissions |
+| `entries` | Business data (child objects). `space_id` identifies the containing space, and `created_by_tenant` identifies the tenant that created the entry. |
 
-`role_permissions` の初期値は次の通り。対応表をテーブルで持つため「`editor` は作成不可」のような調整はデータの変更だけで済む。
+The initial values of `role_permissions` are as follows. Because the mapping is stored in a table, an adjustment such as
+"do not allow `editor` to create" can be made by changing only the data.
 
-|権限| `admin` |`editor` |`viewer` |
-|--|--|--|--|
-| `read` (参照)|✓|✓|✓|
-| `create` (作成)|✓|✓||
-| `update` (更新)|✓|✓||
-| `manage_members` (メンバー管理)|✓|||
-| `delete_orphaned` |✓（規定）|||
-| `delete_any` |選択|||
+| Permission | `admin` | `editor` | `viewer` |
+| --- | --- | --- | --- |
+| `read` | ✓ | ✓ | ✓ |
+| `create` | ✓ | ✓ | |
+| `update` | ✓ | ✓ | |
+| `manage_members` | ✓ | | |
+| `delete_orphaned` | ✓ (default) | | |
+| `delete_any` | Optional | | |
 
-作成者による削除は、アプリケーションロールに関係なく可能である。
-`delete_orphaned` と `delete_any` は、作成者以外のデータを削除するための権限であり、ビジネス要件に応じてどちらか一方を `admin` に付与する
+Creators may delete their own data regardless of application role.
+`delete_orphaned` and `delete_any` allow deletion of data created by other tenants. Grant one of them to `admin`
+according to the business requirements.
 
-`entries` に ` tenant_id ` 列は**ない**。アクセス制御は `space_id` で行、`created_by_tenant` は削除の判定と監査に使う。
+`entries` has **no** `tenant_id` column. Access control uses `space_id`, while `created_by_tenant` is used for deletion
+decisions and auditing.
 
-### 現在のテナントの受け渡し
+### Passing the Current Tenant
 
-アプリケーションは、トランザクションの開始時に、認証済みのテナントIDをPostgreSQLの設定パラメータ（カスタム設定）に設定する。
+When a transaction starts, the application sets the authenticated tenant ID in a PostgreSQL custom configuration
+parameter:
 
-``` sql
+```sql
 BEGIN;
-SET LOCAL app.tenant_id = '<テナントのuuid>';
--- ... 業務SQL ...
+SET LOCAL app.tenant_id = '<tenant UUID>';
+-- ... business SQL ...
 COMMIT;
 ```
 
-`SET LOCAL` はトランザクション終了時に元にもどるため、**コネクションプールで別テナントの値が残る事故を防げる**。
-`SET` (LOCALなし)は使わないこと。未設定の場合、`app.get_current_tenant_id()` は `NULL` を返し、すべてのポリシーが偽になる（なにも参照・操作できない）。
+Because `SET LOCAL` reverts when the transaction ends, **it prevents a different tenant's value from remaining in a
+connection pool**.
+Do not use `SET` without `LOCAL`. If the value is unset, `app.get_current_tenant_id()` returns `NULL`, making every
+policy false (no rows can be read or modified).
 
-### PDP： `app.find_permitted_space_ids`
+### PDP: `app.find_permitted_space_ids`
 
-``` SQL
-CREATE FUNCTION app.find_permitted_space_ids (perm TEXT) RETURNS SETOF UUID 
+```SQL
+CREATE FUNCTION app.find_permitted_space_ids (perm TEXT) RETURNS SETOF UUID
 LANGUAGE sql STABLE SECURITY DEFINER ROWS 10
 SET search_path = pg_temp, app AS $$
   SELECT sm.space_id
@@ -183,17 +212,21 @@ SET search_path = pg_temp, app AS $$
 $$;
 ```
 
-「現在のテナントが、指定した権限を持つスペースの集合」を返す。
-将来、親子会社や委任アドの関係を追加するときも、この関数の中に判定経路を足すだけで、各テーブルのポリシーやアプリケーションのSQLは変更不要になる。
+The function returns "the set of spaces for which the current tenant has the specified permission."
+Even when parent-subsidiary or delegation relationships are added later, only the decision path inside this function
+needs to be extended; the policies and application SQL can remain unchanged.
 
-`SECURITY DEFINER` にしているのは、 `space_members` 自体にもRLSがかかっており、ポリシーの中から参照すると判定が循環するため。
-関数内で必ず `app.get_current_tenant_id()` で絞っているので、他テナントの所属情報は漏れない。`SET search_path` は、`SECURITY DEFINER` 関数で推奨されている設定（search_pathの差し替えによる攻撃の防止）
+`SECURITY DEFINER` is required because RLS also applies to `space_members`; referencing it from inside a policy would
+otherwise create a recursive decision.
+The function always filters by `app.get_current_tenant_id()`, so it does not disclose other tenants' membership
+information. `SET search_path` is the recommended setting for a `SECURITY DEFINER` function because it prevents attacks
+that replace the search path.
 
-### RLS ポリシー
+### RLS Policies
 
-`entries` のポリシーは次のとおり。
+The policies for `entries` are as follows:
 
-``` sql
+```sql
 CREATE POLICY entries_select ON app.entries FOR SELECT
   USING (space_id = ANY (ARRAY(SELECT app.find_permitted_space_ids ('read'))));
 
@@ -205,7 +238,7 @@ CREATE POLICY entries_update ON app.entries FOR UPDATE
   USING (space_id = ANY (ARRAY(SELECT app.find_permitted_space_ids ('update'))))
   WITH CHECK (space_id = ANY (ARRAY(SELECT app.find_permitted_space_ids ('update'))));
 
-CREATE POLICY entries_delete ON app.entries FOR delete 
+CREATE POLICY entries_delete ON app.entries FOR delete
   USING (
     space_id = ANY (ARRAY(SELECT app.find_permitted_space_ids ('read')))
     AND (
@@ -228,121 +261,153 @@ CREATE POLICY entries_delete ON app.entries FOR delete
   );
 ```
 
-削除は、所有者であれば常に可能（スペースのメンバーである間）。作者以外は、`delete_any` 権限があれば全データを、`delete_orphaned` 権限があれば孤立データのみ削除できる（「孤立データと管理者の扱い」を参照）。
+An owner may always delete its data while it remains a member of the space. A non-creator with the `delete_any`
+permission can delete all data, while one with `delete_orphaned` can delete only orphaned data (see "Handling Orphaned
+Data and Administrators").
 
-UPDATEポリシーの `WITH CHECK` の考え方は「UPDATEポリシーの `WITH CHECK` と列レベル権限」で説明する。
+The reasoning behind the UPDATE policy's `WITH CHECK` is explained in "UPDATE Policy `WITH CHECK` and Column-Level
+Privileges."
 
-`space` と `space_members` にも同様にポリシーを設定している。
-メンバーの追加・変更は`manage_members` 権限(admin)を持つテナントだけが行え、BがDを招待することはできない。
-メンバーは物理削除せず `status = 'left'` に変更し、履歴を残す。
+Policies are also configured for `space` and `space_members`.
+Only tenants with the `manage_members` permission (`admin`) can add or modify members, so B cannot invite D.
+Members are not physically deleted; their `status` is changed to `left` to preserve history.
 
->[!IMPORTANT]
-> **ポリシーの書き方による性能差**
+> [!IMPORTANT]
+> **Performance Differences Between Policy Expressions**
 >
-> `space_id IN (SELECT app.find_permitted_space_ids ('read'))` と書くと、
-> PostgreSQLはハッシュ化したサブプランで行を照合し、専権操作（SeqScan）になりやすい。
-> `space_id = ANY (ARRAY(SELECT app.find_permitted_space_ids ('read')))` と書くと、
-> 関数がInitPlanとして１回だけ評価され、**space_id のインデックスが使われる。**
+> With `space_id IN (SELECT app.find_permitted_space_ids ('read'))`,
+> PostgreSQL matches rows using a hashed subplan and is more likely to use a sequential scan (SeqScan).
+> With `space_id = ANY (ARRAY(SELECT app.find_permitted_space_ids ('read')))`,
+> the function is evaluated once as an InitPlan, allowing PostgreSQL to use the `space_id` index.
 >
-> 20万件のデータから「更新日の新しい順に50件」を取得した実測値：
+> Measured results for retrieving 50 records ordered by update time from 200,000 records:
 >
-> | 書き方 | 実行計画 | 実行時間 |
+> | Expression | Execution plan | Execution time |
 > | --- | --- | --- |
-> | `IN (SELECT ...)` | SeqScan（20万件を操作） | 約15ms |
-> | `= ANY (ARRAY(SELECT ...))` | Bitmap Index Scan | 約0.35ms |
+> | `IN (SELECT ...)` | SeqScan (scans 200,000 records) | Approximately 15 ms |
+> | `= ANY (ARRAY(SELECT ...))` | Bitmap Index Scan | Approximately 0.35 ms |
 >
-> データ量が増えるほど差が開くため、必ずARRAY形式でかくこと。関数の `ROWS 10` 、プランナーが使う返却行数の推定値を小さくし、インデックスを選択させやすくするための指定。
+> The difference grows with data volume, so always use the ARRAY form. `ROWS 10` gives the
+> planner a low estimate for the number of returned rows, making it more likely to choose an index.
 
 <!--  -->
 > [!WARNING]
-> **INSERT ... RETURNING と RLS**
+> **`INSERT ... RETURNING` and RLS**
 >
-> `INSERT ... RETURNING` では、挿入した行がSELECTポリシーも満たす必要がある。
-> スペースの作成時は、作成者を `admin` として登録するトリガー（AFTER INSERT）より前にこの判定が行われるため、
-> メンバーかどうかだけで判定すると RETURNING が失敗する。そのため `spaces_select` に `OR created_by = app.get_current_tenant_id ()` を加えている。
+> With `INSERT ... RETURNING`, the inserted row must also satisfy the SELECT policy.
+> When a space is created, this check occurs before the AFTER INSERT trigger registers the creator as an `admin`.
+> Therefore, if the policy checked only membership, RETURNING would fail. `spaces_select` consequently also allows
+> `created_by = app.get_current_tenant_id ()`.
 
-### UPDATE ポリシーの `WITH CHECK` と列レベル権限
+### UPDATE Policy `WITH CHECK` and Column-Level Privileges
 
-UPDATEポリシーでは `USING` が「更新できる既存の行」を、`WITH CHECK` が「更新後の行として許される内容」を判定する。
-本設定では、判定に使う列（ `space_id`、`created_by_tenant` ）の改ざんを防ぐために、次の３点を前提にしている。
+For an UPDATE policy, `USING` determines which existing rows may be updated, while `WITH CHECK` determines which
+resulting rows are allowed.
+This configuration relies on the following three points to prevent tampering with the columns used for decisions
+(`space_id` and `created_by_tenant`).
 
-**(1) WITH CHECK を省略すると、USING と同じ条件になる。** PostgreSQLの使用で、UPDATEポリシーの `WITH CHECK` を省略すると
-`USING` の式が更新後の行の判定にも使われる。ただし本設計では `WITH CHECK` を明示する。
+**(1) If `WITH CHECK` is omitted, the `USING` condition is reused.** In PostgreSQL, when an UPDATE policy omits
+`WITH CHECK`, the `USING` expression is also used to evaluate the updated row. This design nevertheless specifies
+`WITH CHECK` explicitly.
 
-**(2) WITH CHECK は更新前後の値を比較できない。** WITH CHECK が判定するのは更新後の行だけで、「更新前から値を変えていないか」は判定できない。
-そのため、ポリシーだけでは次のようになる。
+**(2) `WITH CHECK` cannot compare values before and after the update.** It evaluates only the updated row and cannot
+determine whether a value was changed from its previous state.
+Consequently, policies alone produce the following behavior:
 
- |操作|ポリシーのみの場合|
- | --- | --- |
- | Bが、更新権限を持たないスペースへデータを移す | RLS違反でエラー（WITH CHECK が効く）|
- | Bが、自分が更新権限を持つスペースへデータを移す | **成功してしまう**|
- | Bが、 `created_by_tenant` を自分に書き換える | **成功してしまう** (WITH CHECKの条件に含まれない列のため)|
+| Operation | With policies only |
+| --- | --- |
+| B moves data into a space for which it has no update permission | RLS violation (blocked by `WITH CHECK`) |
+| B moves data into another space for which it has update permission | **Succeeds** |
+| B changes `created_by_tenant` to itself | **Succeeds** (the column is not part of the `WITH CHECK` condition) |
 
-このため、判断に使う列は**PostgreSQLの列レベル権限（列単位のGRANT）で、更新そのものを禁止**する。
+For this reason, **PostgreSQL column-level privileges (per-column GRANTs) prohibit updates to the decision columns
+themselves**.
 
 ```sql
 GRANT SELECT, INSERT, DELETE ON app.entries TO app_runtime;
 GRANT UPDATE (title, payload) ON app.entries TO app_runtime;
--- 更新できる列を限定
+-- Limit the columns that can be updated
 ```
 
-`space_id` や `created_by_tenant` を更新しようとすると、`permission denied` になる。
-業務用の列を追加したら、このGRANTにも追加すること。
-`spaces` は　`name` のみ、`space_members` は `role`、`status`、`updated_at`  のみ更新権限を付与している。
+An attempt to update `space_id` or `created_by_tenant` results in `permission denied`.
+When business columns are added, they must also be included in this GRANT.
+Only `name` may be updated on `spaces`; only `role`, `status`, and `updated_at` may be updated on `space_members`.
 
-**(3) INSERTと同じ WITH CHECK は付けない。** INSERTポリシーの WITH CHECK に `created_by_tenant = 現在のテナント` を含めているが、
-これをUPDATEポリシーに付けると、更新後の行の所有者がAのままであるため、**BがAの作成したデータを更新できなくなる**。
-所有者と更新者が異なりうる本設計では、UPDATEの `WITH CHECK` がINSERTとは別に定める。
+**(3) Do not add the INSERT `WITH CHECK` condition.** The INSERT policy's `WITH CHECK` contains
+`created_by_tenant = current tenant`, but adding this to the UPDATE policy would prevent B from updating data created by
+A because the resulting row would still be owned by A.
+In this design, where the owner and updater may differ, the UPDATE `WITH CHECK` must be defined separately from INSERT.
 
-まとめると、行更新可否はRLS(USING と WITH CHECK)で、判断に使う列の保護は列レベル権限で、と役割を分けている。
+In summary, RLS (`USING` and `WITH CHECK`) controls whether a row may be updated, while column-level privileges protect
+the columns used to make that decision.
 
-更新者と更新日時は、トリガー関数 `app.set_updated_by_tenant()` で自動的に設定する（`updated_by_tenant`、`updated_at`）。トリガー内で値を変更する列は列レベル権限の対象外なので問題ない。
+The trigger function `app.set_updated_by_tenant()` automatically sets the updater and update time
+(`updated_by_tenant` and `updated_at`).
+There is no issue because columns modified inside a trigger are not subject to column-level privileges.
 
-### 孤立データと管理者の扱い
+### Handling Orphaned Data and Administrators
 
-**課題**：元の要件「削除は作成者のみ」のままだと、作成者がスペースと脱退した後、そのデータを削除できるテナントがいなくなる。作成者（責任者を持つ主体）がいなくなったデータを、本設計では**孤立データ（ Orphaned Data ）**と呼ぶ。
-例えばadminのAが、Bにadminのアプリケーションロールを与えて（管理者の移譲）脱退すると、Aが作成したデータはBにもAにも削除できなくなる。なお、孤立データの参照・更新はスペースの権限で決まるため、残ったメンバーが引き続き行える。問題は削除だけである。
+**Problem:** If the original requirement—"only the creator may delete"—is retained, no tenant can delete data after its
+creator leaves the space. This design calls data whose responsible subject, such as its creator, has disappeared
+**orphaned data**.
+For example, if A, an admin, gives the `admin` application role to B and then leaves, neither B nor A can delete data
+created by A. Reading and updating orphaned data remain governed by space permissions, so the remaining members can
+still perform those operations. The problem affects deletion only.
 
-**参考：Google Drive の２つのモデル**：マイドライブはファイルごとに所有者（個人）がいる個人所有型で、所有者がいなくなる前に所有権を移す運用になる。
-共有ドライブはファイルを共有ドライブ（組織）が所有するコンテナ所有型で、作成者が抜けてもファイルは残り、削除できるかはメンバーのロールで決まる。
-本設計は権限の管理は共有ドライブ型だが、削除だけ作成者で決めるマイドライブ型が混ざっており、孤立データはこの混在から正日。ただし共有ドライブと違い、スペースは会社を跨ぐため、adminが別の会社でありうる点に注意が必要である。
+**Reference: Two Google Drive Models:** My Drive uses an individual ownership model in which each file has an owner (an
+individual), so ownership must be transferred before that owner leaves.
+Shared Drives use a container ownership model in which the shared drive (organization) owns the file. The file remains
+after its creator leaves, and membership roles determine whether it can be deleted.
+This design uses a mixed model: permissions are managed as with a Shared Drive, but deletion is determined by the
+creator as in My Drive. Orphaned data arises from this combination. Also note that, unlike a Shared Drive, a space can
+span companies, so admins may belong to different companies.
 
-**検討した選択肢**：作成者以外の誰が、何を削除できるかの２軸で整理した。
+**Options Considered:** The options were organized along two axes: who other than the creator can delete, and what they
+can delete.
 
-|| 孤立データだけ| 全データ |
-|--|--|--|
-| スペースの所有者（１テナント） | 所有者が孤立データを片付ける | 所有者は全データを削除できる |
-| `admin`（複数可） | admin が孤立データを片付ける | admin は全データを削除できる |
+| | Orphaned data only | All data |
+| --- | --- | --- |
+| Space owner (one tenant) | The owner cleans up orphaned data | The owner may delete all data |
+| `admin` (multiple allowed) | Admins clean up orphaned data | Admins may delete all data |
 
-**決定事項**：
+**Decisions:**
 
-1. **片付けの責任は `admin` が持つ。`admin`は何人いても良い。**
-  スペースの所有者という概念は設けない。`admin` の人数や構成をビジネスごとに決められるほうが、多くの業務に合わせやすいため。
-  `admin`がいなくなる問題は、下記のトリガーで防ぐ。
-2. **`admin` は孤立データだけでなく、全データを削除できる。**
-  `role_permissions` で adminに `delete_orphaned`（孤立データだけ、規定） か `delete_any` （全データ）のどちらかを付与する。ポリシーは両方の条件を OR でもっているため、切り替えはデータの変更だけで済む。
-  `delete_any` は他テナント（他社）が作成したデータの削除を許すことになるため。採用する場合は論理削除（一定期間は復元可能にする）、監査ログ、作成者への通知を併用することを推奨する。
-3. **選択の単位はシステム単位とする。**　`role_permissions` はシステム全体で１つのため。スペースごとに変えたい場合は、スペースに規定項目を持たせるか、権限の対応表をスペースごとに持つ場合がある（「未決事項」を参照）。
+1. **`admin` is responsible for cleanup. Any number of admins is allowed.**
+   There is no concept of a space owner. Allowing each business to choose the number and composition of `admin` members
+   makes the design suitable for more use cases.
+   The trigger below prevents a space from ending up with no admins.
+2. **An `admin` can delete all data, not just orphaned data.**
+   In `role_permissions`, give `admin` either `delete_orphaned` (orphaned data only; default) or `delete_any` (all
+   data). Because the policy combines both conditions with OR, changing the selection requires only a data change.
+   `delete_any` permits deletion of data created by another tenant (another company). If it is adopted, soft deletion
+   (allowing restoration for a limited period), audit logs, and creator notifications are recommended.
+3. **The choice is system-wide.** `role_permissions` has one configuration for the whole system. To vary it by space,
+   store a default option on the space or maintain a permission mapping for each space (see "Open Questions").
 
-**孤立データの判定**：作成者が、そのスペースの有効なメンバー（`status = 'active'`）でないこと、判定はその時点のメンバーの状態で行うため、作成者がスペースに復帰すれば孤立データではなくなり、削除できるのは再び作成者だけになる。データ１件ごとに所有者の列を持たせて書き換える必要はない。
+**Detecting orphaned data:** Data is orphaned when its creator is not an active member of the space (`status =
+'active'`). Because this is evaluated from the current membership state, returning to the space makes the creator
+non-orphaned again, and only the creator can delete the data. There is no need to store and rewrite an owner column for
+each data item.
 
-**管理者の移譲(transfer)の手順**：
+**Administrator Transfer Procedure:**
 
-1. 現在の管理者（`admin`）が後任のテナントへアプリケーションロール `admin` を付与する。
-2. 現在の管理者が自分のロールを下げるか。脱退する。新しいテーブルや関数は不要。
-  元の権限者が権限を持ったまま権限付きで他社にも権限を与える「委任（delegation）」とは別の操作として区別する。
+1. The current administrator (`admin`) grants the `admin` application role to a successor tenant.
+2. The current administrator downgrades its own role or leaves. No new table or function is required.
+   This is distinct from delegation, in which the original grantor retains its permissions while granting permissions to
+   another company.
 
-**`admin` がいなくなることの防止**：トリガー関数 `app.ensure_space_has_admin()` が、`admin` の降格・脱退・削除後に有効な `admin` が0人になる変更を拒否する。
+**Preventing the Loss of All Admins:** The trigger function `app.ensure_space_has_admin()` rejects a change that leaves
+zero active `admin` members after an admin is demoted, leaves, or is deleted.
 
 ```sql
-CREATE FUNCTION app.ensure_space_has_admin () RETURNS trigger 
+CREATE FUNCTION app.ensure_space_has_admin () RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_temp, app AS $$
 BEGIN
   PERFORM 1 FROM app.spaces WHERE id = OLD.space_id FOR UPDATE;
   IF NOT EXISTS(SELECT 1 FROM app.space_members
                 WHERE space_id = OLD.space_id
                 AND role = 'admin' AND status = 'active') THEN
-    RAISE EXCEPTION 'スペース % の有効な admin が0人になる変更はできません', OLD.space_id
+    RAISE EXCEPTION 'Space % cannot have zero active admins', OLD.space_id
       USING ERRCODE = 'check_violation';
   END IF;
   RETURN NULL;
@@ -350,166 +415,198 @@ END $$;
 
 CREATE TRIGGER space_members_ensure_admin
   AFTER UPDATE OR DELETE ON app.space_members
-  FOR EACH ROW 
+  FOR EACH ROW
   WHEN (old.role = 'admin' AND old.status = 'active')
   EXECUTE FUNCTION app.ensure_space_has_admin ();
 ```
 
-adminが２人いて、同時に互いを降格させると、それぞれのトランザクションでは「もう１人adminがいる」と判定されて両方とも通り、adminが0人になりうる。
-これを防ぐため、数える前にスペースの行を `SELECT ... FOR UPDATE` でロックし、同じスペースへの変更を順番に処理させている。
-この方法はPostgreSQLの規定のトランザクション分離レベルである `READ COMMITTED` を前提とする（`REPEATABLE READ` や `SERIALIZABLE` では、ロック待ちの後も古いスナップショットを参照するため、同じ保証は得られない）。
+If two admins concurrently demote each other, both transactions could observe that the other admin exists and commit,
+leaving zero admins.
+To prevent this, the space row is locked with `SELECT ... FOR UPDATE` before counting, serializing changes to the same
+space.
+This assumes PostgreSQL's default transaction isolation level, `READ COMMITTED`.
+`REPEATABLE READ` and `SERIALIZABLE` do not provide the same guarantee because they may continue reading an old snapshot
+after waiting for a lock.
 
-**残る課題**：adminは他のadminを降格・脱退させられる（最後の１人を除く）。また、管理者の移譲に受けての同意は不要となっている。どちらも「未決事項」に記載する。
+**Remaining Issues:** An admin can demote or remove another admin (unless it is the last one). Approval from a tenant
+receiving an administrator transfer is not required. Both issues are listed under "Open Questions."
 
-### 動作確認結果
+### Verification Results
 
-[`05_tests.sql`](./sql/05_tests.sql) を実行した結果を示す。すべて想定どおりです。
+These are the results of running [`05_tests.sql`](./sql/05_tests.sql). All behaved as expected.
 
-| # | 操作 | 結果 |
-|---|---|---|
-| 1 | Aがスペースを作成し、B=editor,C=viewerを追加、データを作成 | 成功 |
-| 2 | Bが参照・更新・作成 | 成功 |
-| 2 | BがAのデータを削除 | 0件（削除されない） |
-| 3 | Bが `created_by_tenant` を書き変え | permission denied |
-| 3 | Bが `space_id` を書き変え（別スペースへの移動） | permission denied |
-| 4 | BがDをメンバーに追加 | RLS違反でエラー |
-| 5 | Cが参照 | 成功 |
-| 5 | Cが更新 | 0件（更新されない） |
-| 5 | Cが作成 | RLS違反でエラー |
-| 6 | Dがデータ・スペース・メンバーを参照| 全て0件 |
-| 7 | テナント未設定で参照 | 0件 |
-| 8 | Aが参照 | Bによる更新（ `updated_by_tenant` = B` ）とBが作成したデータが見える|
-| 8 | AがBの作成したデータを削除 | 0件（削除されない） |
-| 8 | Aが自分のデータを削除 | 1件削除 |
-| 9 | AがCの状態を `left` に変更したあと、Cが参照 | 0件 |
-| 10 | 唯一のadminであるAが脱退 | エラー（adminが0人になる変更はできない） |
-| 12 | AがBをadminにしてから脱退（管理者の移譲） | 成功 |
-| 13 | C(editor)がAの孤立データを削除 | 0件（削除されない） |
-| 13 | B(admin)が在籍中のCが作成したデータを削除 | 0件（孤立データではない） |
-| 13 | B(admin)がAが作成したデータを削除 | 1件削除 |
+| # | Operation | Result |
+| --- | --- | --- |
+| 1 | A creates a space, adds B as `editor` and C as `viewer`, and creates data | Success |
+| 2 | B reads, updates, and creates data | Success |
+| 2 | B deletes A's data | 0 rows (not deleted) |
+| 3 | B changes `created_by_tenant` | Permission denied |
+| 3 | B changes `space_id` (moves the data to another space) | Permission denied |
+| 4 | B adds D as a member | RLS violation |
+| 5 | C reads | Success |
+| 5 | C updates | 0 rows (not updated) |
+| 5 | C creates | RLS violation |
+| 6 | D reads data, spaces, and members | All return 0 rows |
+| 7 | Read with no tenant configured | 0 rows |
+| 8 | A reads | Can see B's update (`updated_by_tenant` = B) and data created by B |
+| 8 | A deletes data created by B | 0 rows (not deleted) |
+| 8 | A deletes its own data | 1 row deleted |
+| 9 | C reads after A changes C's status to `left` | 0 rows |
+| 10 | A, the only admin, leaves | Error (a change cannot leave zero admins) |
+| 12 | A makes B an admin and leaves (administrator transfer) | Success |
+| 13 | C (`editor`) deletes A's orphaned data | 0 rows (not deleted) |
+| 13 | B (`admin`) deletes data created by C while C is still a member | 0 rows (not orphaned) |
+| 13 | B (`admin`) deletes data created by A | 1 row deleted |
 
-実行手順：
+Run the tests with:
 
 ```sh
 ./run-tests.sh
 ```
 
-接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
-スクリプトは既存の `demo_authz_rebac` を削除してから再作成します。
+The destination host and user can be changed with `PGHOST` and `PGUSER`.
+The script drops the existing `demo_authz_rebac` database and recreates it.
 
-`01_role.sql` と `02_tenant-isolation-schema.sql` はテナント分離のファイルへのシンボリックリンクです。
-`05_tests.sql` は確認後に `entries`、`space_members`、`spaces` のテストデータを削除し、
-`04_seed.sql` の初期データを残します。
+`01_role.sql` and `02_tenant-isolation-schema.sql` are symbolic links to tenant-isolation files.
+After verification, `05_tests.sql` deletes the test data from `entries`, `space_members`, and `spaces`,
+leaving the initial data from `04_seed.sql`.
 
-### 拡張の方向性
+### Future Extensions
 
-いずれもPDP関数 `app.find_permitted_space_ids()` に判定経路を追加する形で実装する。
+Each extension adds another decision path to the PDP function `app.find_permitted_space_ids()`.
 
-**スペース内でのデータ分類による制御**：同じスペース内でも一部のデータだけCに見せたい場合は、まずスペースを分けることを検討する。
-それが業務上不自然なら。 `entries` にデータ分類（例：通常/秘密）の属性を持たせ、メンバーごとに参照できる分類を設定する。
-これはABAC（属性ベースのアクセス制御）の要素を加えることにあたる。分類の種類は少数に限定し、オブジェクト単位のACLに戻らないようにする。
+**Controlling Data Classification Within a Space:** If only part of the data in a space should be visible to C, first
+consider splitting the space.
+If that would be unnatural for the business, add a data-classification attribute (for example, standard/confidential) to
+`entries` and configure which classifications each member may read.
+This adds an element of ABAC (attribute-based access control). Limit the number of classification types so that the
+design does not regress to per-object ACLs.
 
-**テナントの親子関係（子会社など）**：「B'はBの子会社で、Bと同じ権限を持つ」場合は、テナント間の親子関係のテーブルを作り、 `find_permitted_space_ids()` で親テナントの所属もたどる。
+**Tenant Hierarchies (for example, Subsidiaries):** If "B' is a subsidiary of B and has the same permissions as B,"
+create a table for parent-child relationships between tenants and make `find_permitted_space_ids()` also traverse the
+parent's memberships.
 
-``` sql
+```sql
 CREATE TABLE app.tenant_relations (child_tenant uuid, parent_tenant uuid);
 ```
 
-**権限の委任**：「BがCに期限付きで編集権限を委任する」場合は、委任のテーブルを作り、有効期限内のものを `app.find_permitted_space_ids()` の結果に含める。
+**Permission Delegation:** If "B delegates edit permission to C for a limited period," create a delegation table and
+include unexpired delegations in the results from `app.find_permitted_space_ids()`.
 
-``` sql
+```sql
 CREATE TABLE app.delegations (
-  space_id uuid, from_tenant uuid, to_tenant uuid, role text, expires_at timestamptz  
+  space_id uuid, from_tenant uuid, to_tenant uuid, role text, expires_at timestamptz
 );
 ```
 
-`find_permitted_space_ids()` を拡張した場合のイメージ：
+Example of an extended `find_permitted_space_ids()`:
 
-``` sql
-  SELECT space_id FROM app.space_members WHERE tenant_id = :me      -- 直接の所属
-  UNION 
-  SELECT m.space_id FROM app.space_members m 
+```sql
+  SELECT space_id FROM app.space_members WHERE tenant_id = :me      -- Direct membership
+  UNION
+  SELECT m.space_id FROM app.space_members m
     INNER JOIN tenant_relations r ON r.parent_tenant = m.tenant_id
-    WHERE r.child_tenant = :me                                      -- 親テナント経由
-  UNION   
-  SELECT space_id FROM app.delegations 
-  WHERE to_tenant = :me AND expires_at > now();                     -- 委任
-  --（実際には書く経路でアプリケーションロールから権限への絞り込みも行う）
+    WHERE r.child_tenant = :me                                      -- Through a parent tenant
+  UNION
+  SELECT space_id FROM app.delegations
+  WHERE to_tenant = :me AND expires_at > now();                     -- Delegation
+  -- (In practice, each path also filters application roles to the requested permission.)
 ```
 
-**スペースの階層化*： スペースに親スペースを持たせ、親スペースのメンバーはこスペースも参照できるようにする。
-階層が深くなり再起的な判定が増える場合には、「参考：外部の認可サービスによるReBAC」の利用を検討する目安になる。
+**Space Hierarchies:** Give a space a parent space and allow members of the parent space to read child spaces.
+If the hierarchy becomes deep enough to require many recursive decisions, consider using the approach described in
+"Reference: ReBAC Through an External Authorization Service."
 
-### 運用・実装上の注意点
+### Operational and Implementation Considerations
 
-**サイドチャンネルによる存在の推測**：RLSで行を隠しても、一位瀬谷区違反（「その値はすでに存在する」）、外部キー制約の成否mAPIの `403` と`404` の使い分け、件数や集計値から、データの存在を推測されうる。
-主キーにはUUIDを使い、一位制約違反はスペース単位で設定し、APIでは権限がない場合と存在しない場合を同じレスポンス（ `404` ｀）にする。
+**Side-Channel Inference of Existence:** Even if RLS hides rows, a user may infer their existence through
+unique-constraint violations ("that value already exists"), the result of a foreign-key constraint, whether an API
+distinguishes `403` from `404`, or record counts and aggregate values.
+Use UUID primary keys, scope uniqueness constraints to each space, and make the API return the same response (`404`)
+whether access is denied or the resource does not exist.
 
-**接続するDBロール**：アプリケーションは必ず `app_runtime` ロールで接続する。
-管理画面やバッチ処理で `app_owner` を使う場合には、RLSが適用されないことを前提に設計する。
+**Connecting Database Role:** The application must always connect with `app_runtime`.
+If an administrative UI or batch process uses `app_owner`, design it on the assumption that RLS is not applied.
 
-**インデックス**： `entries(space_id, ...)` は必須。よく使う並び順の列（更新日時など）を後ろにつけた複合インデックスにする。
-`space_members(tenant_id, status)` も `find_permitted_space_ids()` での検索に使うため必須。
+**Indexes:** `entries(space_id, ...)` is required. Add frequently used ordering columns, such as update time, as
+trailing columns in a composite index.
+`space_members(tenant_id, status)` is also required because it is queried by `find_permitted_space_ids()`.
 
-**監査ログ**：複数のテナントが同じデータを更新するため、updated_by_tenant に加えて変更履歴（誰が・いつ・なにを変更したか）を記録するテーブルを早めに用意する。
+**Audit Logs:** Because multiple tenants update the same data, prepare a table early that records both the
+`updated_by_tenant` value and a change history (who changed what and when).
 
-**列単位の更新制御**：「Bは一部の列だけ更新できる」といった要件はRLSでも列レベル権限（DBロール単位）でも表現できない。トリガーまたはアプリケーション側で検証する。
+**Per-Column Update Control:** A requirement such as "B may update only some columns" cannot be represented by either
+RLS or column-level privileges (which apply per database role). Validate it with a trigger or in the application.
 
-**adminの不在**：トリガーで防いでいる（「孤立データと管理者の扱い」を参照）。トランザクション分離レベルを READ COMMITTED 以外に変える場合には、防ぎ方を見直すこと。
+**Absence of Admins:** This is prevented by a trigger (see "Handling Orphaned Data and Administrators"). If changing the
+transaction isolation level from READ COMMITTED, reconsider the prevention mechanism.
 
-## 用語と出典
+## Terms and Sources
 
-| 用語 | 意味 |　位置付け |
-|---|---|---|
-|アクセス制御|誰がどの資源にどの操作を行えるかを決め、強制する仕組み。判定することを「認可」と呼ぶ。|一般用語|
-|ACL(Access Control List)|対象ごとに、誰がどの操作を行えるかを列挙するアクセス制御方式。|一般用語|
-|RBAC(Role-Based Access Control)|ユーザーに直接権限を割り当てるのではなく、ロールに権限を割り当て、ユーザーにロールを割り当てるアクセス制御方式。ロール間の継承は「海藻型RBAC」として定義される|NISTのモデルをもとに ANSI INCITS 359として標準化|
-|スコープ付きのロール割り当て|ロールの割り当てを特定のリソース範囲に限定する方式（例：Azure RBACのスコープ）| 業務上の呼び方。規格の用語ではない|
-|ABAC(Attribute-Based Access Control)|主体・対象・環境の属性の組み合わせで判定する方式。|NIST SP 800-162 で定義 |
-|ReBAC(Relationship-Based Access Control)|主体と対象、または対象同士の関係から権限を導く方式。ロールも関係の一種として表現できるため、RBACを包含できる|学術的に定式化（Fongら2011年）。GoogleのZanzibar論文（2019年）以降、産業界で普及|
-|親オブジェクトによる権限継承|親（コンテナ）に付与した権限を子オブジェクトに引き継ぐこと|ReBACの典型的なパターン|
-|PDP(Policy Decision Point)|アクセス要求に対して、ポリシーに基づき許可・拒否を判定する機能。|XACML（OASIS標準）などで使われる用語|
-|RLS(Row-Level Security)|行単位でアクセスを制御するデータベースの機能。PostgreSQLでは「行セキュリティポリシー」|PostgreSQLの機能|
-|列レベル権限|列単位で付与する権限(GRANT UPDATE (列名) ON テーブル名 TO ロール名)|PostgreSQLの機能|
-|マテリアライズ| 計算結果を事前に保存しておくこと（マテリアライズどビューと同じ意味）|一般用語|
-|new enemy problem|権限を取り消した直後に、古い権限情報で判定されてアクセスを許してしまう問題|Zanzibar論文（2019年）の用語。定訳なし|
-|スペース|データをまとめて管理する単位。スペースのメンバーに対して、スペース内のデータへのアクセス権限を付与する。|本書での呼び方|
-|作成者|データを作成したテナント。( `created_by_tenant` )。削除の判定と監査に使う。変更しない|本書での呼び方|
-|孤立データ（orphaned data）|作成者など責任を持つ主体がいなくなったデータ。本資料では、作成者がスペースの有効なメンバー出ないデータ|一般用語|
-|移譲(transfer)|権限を他社に移し、元の権限者は失うこと。本資料では管理者の移譲|一般用語|
-|委任(delegation)|権限の一部を他者に与えること。元の権限者は権限を保持する|一般用語|
+| Term | Meaning | Context |
+| --- | --- | --- |
+| Access control | A mechanism that determines and enforces who may perform which operations on which resources. The decision itself is called "authorization." | General term |
+| ACL (Access Control List) | An access-control method that enumerates who may perform which operations for each object. | General term |
+| RBAC (Role-Based Access Control) | An access-control method that assigns permissions to roles and roles to users rather than assigning permissions directly to users. Inheritance between roles is defined as "hierarchical RBAC." | Standardized as ANSI INCITS 359 based on the NIST model |
+| Scoped role assignment | A method that restricts a role assignment to a particular resource scope, as with Azure RBAC scopes. | A business term, not a standards term |
+| ABAC (Attribute-Based Access Control) | A method that makes decisions using combinations of subject, object, and environmental attributes. | Defined in NIST SP 800-162 |
+| ReBAC (Relationship-Based Access Control) | A method that derives permissions from relationships between subjects and objects or between objects. It can include RBAC because roles can also be represented as relationships. | Academically formalized by Fong et al. (2011). Widely adopted in industry after Google's Zanzibar paper (2019) |
+| Permission inheritance from a parent object | Inheriting a child object's permissions from its parent (container). | A typical ReBAC pattern |
+| PDP (Policy Decision Point) | The function that evaluates an access request and permits or denies it according to policy. | A term used in XACML (an OASIS standard) and elsewhere |
+| RLS (Row-Level Security) | A database feature that controls access at the row level. In PostgreSQL, it is called "row security policies." | PostgreSQL feature |
+| Column-level privileges | Privileges granted per column (`GRANT UPDATE (column_name) ON table_name TO role_name`). | PostgreSQL feature |
+| Materialize | Store a computed result in advance (with the same meaning as a materialized view). | General term |
+| New enemy problem | A problem in which access is granted based on stale permission information immediately after a permission is revoked. | Term from the Zanzibar paper (2019), with no established translation |
+| Space | A unit for grouping and managing data. Members of a space receive access permissions to data in that space. | Term used in this document |
+| Creator | The tenant that created the data (`created_by_tenant`). Used for deletion decisions and auditing; does not change. | Term used in this document |
+| Orphaned data | Data for which no responsible subject, such as its creator, remains. In this document, data whose creator is not an active member of its space. | General term |
+| Transfer | Moving a permission to another party so that the original holder loses it. In this document, transfer of administrator privileges. | General term |
+| Delegation | Granting part of a permission to another party while the original holder retains it. | General term |
 
-## 参考：外部の認可サービスによる ReBAC
+## Reference: ReBAC Through an External Authorization Service
 
-現時点では不要と判断したが、しょうりゃいの選択肢として要点のみ記す。
+This is not currently considered necessary, but the key points are included as a future option.
 
-**Zanzibar**：Googleが社内で使用している認可シシテム。2019年に論文で設計が公開された。製品やライブラリとしては提供されておらず、規格でもない。
-権限を `document:123#viewer@user：alice` のような「オブジェクト・関係・主体」のくみ（relation tuple, 関係タプル）で表現する。
+**Zanzibar:** An authorization system used internally by Google. Its design was published in a 2019 paper. It is not
+offered as a product or library and is not a standard.
+It represents permissions as relation tuples—combinations of object, relation, and subject—such as
+`document:123#viewer@user:alice`.
 
-**実装**：Zanzibarの論文をもとにしたOSSや製品として、SpiceDB, OpenFGA, Ory Keto, Permify などがある。いずれも独立した認可サービス（PDP）として動作し、アプリケーションからAPIやSDKで問い合わせる、スキーマの記述言語やAPIは製品ごとに異なる互換性はない。
+**Implementations:** OSS projects and products based on the Zanzibar paper include SpiceDB, OpenFGA, Ory Keto, and
+Permify. Each runs as a separate authorization service (PDP) queried by an application through an API or SDK. Schema
+languages and APIs differ between products, so they are not interoperable.
 
-**本設計との対応**：tenant・space・entry はReBACでいう「オブジェクトの型」、admin・editor・viewer は「関係」、スペースからデータへの権限継承は「親オブジェクトによる権限継承」にあたる。本設計はReBACの基本形をPostgreSQL内で実装したものと位置付けられる。
+**Mapping to This Design:** `tenant`, `space`, and `entry` correspond to object types in ReBAC; `admin`, `editor`, and
+`viewer` correspond to relations; and permission inheritance from a space to data corresponds to "permission inheritance
+from a parent object." This design can therefore be viewed as implementing the basic ReBAC pattern within PostgreSQL.
 
-**導入する場合の構成**：「どのテナントがどのスペースにどの権限を持つか」の判定だけを認可サービスに移し、データ本体と行の絞り込みはPostgreSQLに残す。
-認可サービスで扱い単位はスペースまでとし、データ１件ごとの関係は持たせない。PDP関数 `find_permitted_space_ids()` の中身を、認可サービスの判定結果を参照する形に差し替えれば、RLSポリシーやアプリケーションのSQLは変更せずに移行できる。
+**Architecture When Adopted:** Move only the decision of "which tenant has which permission for which space" to the
+authorization service, leaving the data itself and row filtering in PostgreSQL.
+The authorization service should operate at the space level and should not store relationships for individual data
+items. The implementation of the PDP function `find_permitted_space_ids()` can be replaced with a lookup against the
+authorization service while leaving RLS policies and application SQL unchanged.
 
-**性能と可溶性**：リクエストごとに認可サービスへ一覧の問い合わせを行うと、ネットワークの往復と列挙処理による遅延（数十〜数百ms）が加わり、認可サービスの障害時にはシステム全体が停止する。
-導入する場合には、認可サービスの判定結果をPostgreSQLのテーブルにマテリアライズし、RLSはそのテーブルを参照する構成にする。権限を取り消す変更だけは即時に反映させる（new enemy problem への対策）。
+**Performance and Availability:** Querying a list from the authorization service for every request adds tens to hundreds
+of milliseconds of latency from network round trips and enumeration. An authorization-service outage can also stop the
+entire system.
+When adopting such a service, materialize its decisions in a PostgreSQL table and have RLS reference that table. Changes
+that revoke permissions alone should be reflected immediately to mitigate the new enemy problem.
 
-**導入を検討する目安**：テナントの親子関係、権限の委任、スペースの階層化が重なり、`find_permitted_space_ids()` の再起的な判定やUNIONの保守が困難になったとき。
+**When to Consider Adoption:** Consider it when tenant hierarchies, permission delegation, and space hierarchies overlap
+and recursive decisions or UNIONs in `find_permitted_space_ids()` become difficult to maintain.
 
-## 未決事項
+## Open Questions
 
-|項目|内容|
-|---|---|
-|メンバーでなくなった後の削除|所有者がスペースのメンバーでなくなった後も、自分のデータを削除できるべきか（現状・不可、孤立データとしてadminが片付ける）|
-|脱退したテナントのデータ|メンバーでなくなったテナントが作成したデータを、スペースに残すか引き受けるか|
-|メンバー追加の承認| adminが単独で追加できる現状でよいか、既存メンバーの承認を必要とするか('status' = 'invited' を利用)|
-|削除範囲の選択単位|`delete_orphaned` と `delete_any` をシステム単位で選ぶか、スペースごとに選べるようにするか|
-|admin同士の降格|adminが他のadminを降格・脱退させられる現状でよいか|
-|管理者移譲の同意|新しい管理者となるテナントの同意を必要とするか|
-|脱退した作成者からのスペースの参照|space_selectの「作成社は参照できる」条件により、脱退後もスペースの行（名前）が見える。データは見えない。完全に見えなくするなら、スペースの作成を関数経由にしてこの条件をはずす|
-|スペースの粒度| なにを１つのスペースとするか（取引先のくみ後と／案件ごと／契約ごと）|
-|データ分類の要否|スペース内でデータ分類による制御が必要になるか|
-|物理削除か論理削除か| `entries` の削除を論理削除にsるか（監査要件による）|
-|変更履歴|監査ログのテーブル設計|
+| Item | Details |
+| --- | --- |
+| Deletion after leaving a space | Should an owner still be able to delete its data after leaving the space? (Currently no; an `admin` cleans it up as orphaned data.) |
+| Data created by a departing tenant | Should data created by a tenant that leaves remain in or be taken over by the space? |
+| Approval for adding members | Is it sufficient for an `admin` to add a member alone, or should existing members approve? (`status = 'invited'` could be used.) |
+| Scope for selecting deletion permissions | Should `delete_orphaned` or `delete_any` be selected system-wide or per space? |
+| Demotion between admins | Should one admin be allowed to demote or remove another admin as it currently can? |
+| Consent to administrator transfer | Should the tenant becoming the new administrator be required to consent? |
+| Viewing a space after its creator leaves | Because the `space_select` condition allows the creator to read the space, the row (including its name) remains visible after the creator leaves, although its data is not. To make the space completely invisible, create spaces through a function and remove this condition. |
+| Space granularity | What constitutes one space (a group of business partners, a project, or a contract)? |
+| Need for data classification | Is data-classification control needed within a space? |
+| Physical or logical deletion | Should `entries` be soft-deleted for audit requirements? |
+| Change history | Design of the audit-log table |

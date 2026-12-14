@@ -107,7 +107,7 @@ BEGIN
       space_id = OLD.space_id
       AND ROLE = 'admin'
       AND status = 'active') THEN
-  RAISE EXCEPTION 'スペース % の有効な admin が0人になる変更はできません', OLD.space_id
+  RAISE EXCEPTION 'Cannot change space % because it would leave no active admin', OLD.space_id
     USING ERRCODE = 'check_violation';
 END IF;
   RETURN NULL;

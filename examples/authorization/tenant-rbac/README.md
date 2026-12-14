@@ -1,150 +1,165 @@
-# テナント分離を前提としたテナント内 RBAC
+# Tenant-level RBAC with tenant isolation
 
-複数テナントが同じ PostgreSQL データベースを利用する場合に、行レベルセキュリティ
-（Row-Level Security、RLS）でテナントごとのデータを分離する方法を検討します。
+This example explores using Row-Level Security (RLS) to separate data by tenant when
+multiple tenants share a PostgreSQL database.
 
-このサンプルでは、
-[テナント分離のサンプル](../tenant-isolation/README.md)で構成した環境にロールベースアクセス制御（RBAC）を追加します。
+It adds role-based access control (RBAC) to the environment configured in the
+[tenant isolation example](../tenant-isolation/README.md).
 
-アプリケーション固有のロールと権限は PostgreSQL のテーブルで管理します。
-ユーザーに割り当てたロールに応じて、現在のテナント内で各テーブルに対して実行できる CRUD を制御するのが目的です。
-PostgreSQL のロールは、共有する DB 用ロールとして `app_owner` と `app_runtime` を使用します。
-ユーザーごとに PostgreSQL のロールは作成しません。
+Application-specific roles and permissions are stored in PostgreSQL tables.
+The goal is to control which CRUD operations a user can perform on each table
+within the current tenant, based on the roles assigned to that user.
+The shared database roles `app_owner` and `app_runtime` are used as PostgreSQL
+roles; no PostgreSQL role is created for each user.
 
-テナント境界は前提となるサンプルが提供します。
-この README ではテナント分離を再定義せず、テナント越境やテナント間共有も扱いません。
+The prerequisite example supplies the tenant boundary. This README does not
+redefine tenant isolation or cover cross-tenant access or cross-tenant sharing.
 
-## 基本方針
+## Basic policy
 
-RBAC 層には次の機能を求めます。
+The RBAC layer is expected to provide the following capabilities:
 
-- 共有の `app_runtime` 接続ロールを使用する
-- アプリケーション固有のロールと権限を PostgreSQL のテーブルで管理する
-- 1 ユーザーに複数ロールを割り当て、権限を `OR` で合算する
-- `document.read` や `document.update` のように操作単位の権限を定義する
-- テナント固有のテーブルごとに操作別の RLS ポリシーを設定する
-- テナントまたはユーザーのコンテキストが未設定なら権限を持たない
+- Use the shared `app_runtime` connection role.
+- Store application-specific roles and permissions in PostgreSQL tables.
+- Assign multiple roles to one user and combine their permissions with `OR`.
+- Define operation-level permissions such as `document.read` and `document.update`.
+- Configure operation-specific RLS policies for each tenant-specific table.
+- Grant no permissions when the tenant or user context is unset.
 
-前提となるテナント分離がテナント境界を強制し、RBAC はその境界内で利用可能な操作だけを絞り込みます。
+The prerequisite tenant isolation enforces the tenant boundary, while RBAC
+limits the operations available within that boundary.
 
-### 対象範囲
+### Scope
 
-このサンプルが扱う内容は次のとおりです。
+This example covers:
 
-- サンプルテーブルに対する `SELECT`、`INSERT`、`UPDATE`、`DELETE` の認可
-- アプリケーションロールの割り当てと解除
-- RLS ポリシーとは別に管理する権限データ
-- トランザクション単位で設定する `app.tenant_id` と `app.user_id`
-- RLS ポリシーから呼び出す `SECURITY DEFINER` の権限判定関数
-- `documents.created_by` を所有者として追加権限を付与する設計
+- Authorization of `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the sample tables
+- Assignment and removal of application roles
+- Permission data managed separately from RLS policies
+- Transaction-scoped `app.tenant_id` and `app.user_id` settings
+- A `SECURITY DEFINER` permission-checking function called from RLS policies
+- A design that grants additional permissions to the owner identified by
+  `documents.created_by`
 
-このサンプルでは次の内容を扱いません。
+This example does not cover:
 
-- テナント越境、テナント間共有、テナントの探索
-- ユーザー認証、パスワード管理、ユーザーごとの PostgreSQL ロール
-- ReBAC や ABAC
-- 拒否権限、ロール階層、一時的なロール付与
-- ユーザー、ロール、権限、割り当てを管理する UI や API
-- 列単位の認可
+- Cross-tenant access, cross-tenant sharing, or tenant discovery
+- User authentication, password management, or per-user PostgreSQL roles
+- ReBAC or ABAC
+- Deny permissions, role hierarchies, or temporary role grants
+- A UI or API for managing users, roles, permissions, and assignments
+- Column-level authorization
 
-### 前提となるテナント分離
+### Prerequisite tenant isolation
 
-[テナント分離のサンプル](../tenant-isolation/README.md)を前提とします。
-このディレクトリの `01_role.sql` と `02_tenant-isolation-schema.sql` は、
-前提となるロールとスキーマへのシンボリックリンクです。
-`04_seed.sql` には前提のシードと RBAC の追加シードをまとめています。
-別のファイルへコピーして準備する必要はありません。
+This example assumes the
+[tenant isolation example](../tenant-isolation/README.md).
+In this directory, `01_role.sql` and `02_tenant-isolation-schema.sql` are
+symbolic links to the prerequisite roles and schema.
+`04_seed.sql` contains both the prerequisite seed data and the additional RBAC
+seed data. There is no need to copy and prepare it in a separate file.
 
-RBAC サンプルは、次の構成が存在する前提です。
+The RBAC example assumes that the following components exist:
 
-- 共有する `app_owner` と `app_runtime` の PostgreSQL ロール
-- `app` スキーマ
-- `tenants`、`users`、`documents` テーブル
-- `app.get_current_tenant_id()` 関数
-- テナント ID を含む複合キーと外部キー
-- テナント固有テーブルの `RESTRICTIVE` テナントポリシー
-- トランザクション単位の `app.tenant_id` 設定
+- The shared PostgreSQL roles `app_owner` and `app_runtime`
+- The `app` schema
+- The `tenants`, `users`, and `documents` tables
+- The `app.get_current_tenant_id()` function
+- Composite keys and foreign keys that include tenant IDs
+- `RESTRICTIVE` tenant policies for tenant-specific tables
+- The transaction-scoped `app.tenant_id` setting
 
-前提のサンプルでは、テナント分離を単独で確認できるように、
-テナント内ではすべての対象操作を許可する広い `PERMISSIVE` ポリシーを用意しています。
-RBAC を設定するときは、次の広いポリシーを削除または置き換えます。
+The prerequisite example provides broad `PERMISSIVE` policies that allow all
+applicable operations within a tenant so that tenant isolation can be tested by
+itself. Remove or replace the following broad policies when configuring RBAC.
 
-| テーブル | 前提のサンプルで作成する広いポリシー | RBAC での扱い |
+| Table | Broad policy created by the prerequisite example | RBAC handling |
 |---|---|---|
-| `users` | `SELECT` 用の `users_tenant_access` | `users_select` に置き換える |
-| `documents` | すべての操作を許可する `documents_tenant_access` | 操作ごとのポリシーに置き換える |
+| `users` | `users_tenant_access` for `SELECT` | Replace with `users_select` |
+| `documents` | `documents_tenant_access`, which allows all operations | Replace with operation-specific policies |
 
-広い `PERMISSIVE` ポリシーを残してはいけません。
-PostgreSQL は適用対象の `PERMISSIVE` ポリシーを `OR` で結合するため、
-`USING (true)` や `WITH CHECK (true)` が残ると RBAC の制限を迂回できます。
+Do not leave broad `PERMISSIVE` policies in place. PostgreSQL combines applicable
+`PERMISSIVE` policies with `OR`, so an `USING (true)` or `WITH CHECK (true)` that
+remains could bypass the RBAC restrictions.
 
-`RESTRICTIVE` のテナントポリシーは変更しません。
-ここで示す RBAC の設計には、テナント分離側の修正は必要ありません。
+Leave the `RESTRICTIVE` tenant policies unchanged. The RBAC design shown here does
+not require any changes on the tenant-isolation side.
 
-## 検討した方式
+## Approaches considered
 
-| 方式 | メリット | デメリット | 判断 |
+| Approach | Advantages | Disadvantages | Decision |
 |---|---|---|---|
-| ユーザーごとに PostgreSQL ロールを作る | `GRANT` と PostgreSQL ロールの機能をそのまま使える | ユーザー数に応じてロールと接続管理が増える。コネクションプールと相性が悪い | 採用しない |
-| アプリケーションだけで RBAC を判定する | 業務要件に合わせて柔軟に実装できる | 条件の付け忘れや、管理処理など別の SQL 経路からの操作を DB 側で防げない | 単独では採用しない |
-| RLS ポリシーにロール名を直接記述する | ポリシーだけで判定でき、構成が単純になる | ロールの権限を変更するたびにポリシー変更が必要になる | 採用しない |
-| ロール・権限テーブルを RLS の判定に使う | 共有 DB ロールを維持しながら、権限変更をデータで表現できる。操作ごとの条件を DB 側でも強制できる | 権限データ、判定関数、ポリシーの管理が増える | 今回採用 |
+| Create a PostgreSQL role for each user | Directly uses `GRANT` and PostgreSQL role features | The number of roles and connection-management requirements grows with the user count; poor fit with connection pooling | Not adopted |
+| Evaluate RBAC only in the application | Can be implemented flexibly around business requirements | Cannot protect against omitted checks or SQL executed through other paths, such as administrative jobs, at the database level | Not adopted alone |
+| Write role names directly in RLS policies | Authorization can be decided by policies alone, keeping the configuration simple | Policies must be changed whenever a role's permissions change | Not adopted |
+| Use role and permission tables in RLS decisions | Retains shared database roles while representing permission changes as data; can enforce operation-specific conditions in the database | More permission data, decision functions, and policies to manage | Adopted |
 
-### ユーザーごとに PostgreSQL ロールを作る
+### Create a PostgreSQL role for each user
 
-PostgreSQL のロールと `GRANT` だけでユーザーを管理する方式です。
-標準のロール機能を利用できますが、ユーザー数に応じて DB ロールを増やす必要があります。
+This approach manages users using only PostgreSQL roles and `GRANT`. It can use the
+standard role features, but it requires creating more database roles as the user
+count grows.
 
-Web アプリケーションは通常、共通の接続ロールとコネクションプールを使用します。
-ユーザーごとの DB ロールに切り替える設計では接続管理が複雑になるため、このサンプルでは採用しません。
+Web applications typically use a shared connection role and connection pool.
+Switching to a database role for each user would complicate connection
+management, so this example does not use that design.
 
-### アプリケーションだけで RBAC を判定する
+### Evaluate RBAC only in the application
 
-アプリケーションが認証済みユーザーのロールと権限を取得し、実行前に操作可否を判定する方式です。
-業務要件に合わせた判定を実装しやすい一方、アプリケーションから実行されるすべての SQL 経路に
-同じ判定を組み込む必要があります。
+In this approach, the application retrieves the authenticated user's roles and
+permissions and determines before execution whether an operation is allowed.
+Although this makes it easy to implement decisions that match business
+requirements, every SQL path executed by the application must include the same
+checks.
 
-条件の付け忘れや、管理処理など別経路からの SQL 実行を DB 側では防げません。
-アプリケーション側の判定は併用しますが、RBAC の唯一の防御にはしません。
+The database cannot protect against an omitted check or SQL executed through
+another path, such as an administrative job. Application-side checks can be used
+in addition, but not as the sole RBAC defense.
 
-### RLS ポリシーにロール名を直接記述する
+### Write role names directly in RLS policies
 
-`admin` や `editor` などのロール名を RLS ポリシーへ直接記述する方式です。
-ロール数が少なく変更がない場合は単純ですが、ロールに含める権限を変更するたびにポリシーの修正が必要です。
+This approach writes role names such as `admin` and `editor` directly into RLS
+policies. It is simple when there are few roles and they do not change, but the
+policies must be modified whenever the permissions included in a role change.
 
-同じ操作権限を共有するロールを追加した場合も、各ポリシーへロール名を追加しなければなりません。
-ロールの構成と RLS ポリシーの定義が密接に結び付くため、このサンプルでは採用しません。
+Adding another role that shares the same operation permissions also requires
+adding its name to every relevant policy. Because this tightly couples role
+configuration to RLS policy definitions, this example does not use the approach.
 
-### ロール・権限テーブルを RLS の判定に使う
+### Use role and permission tables in RLS decisions
 
-ロール、権限、対応関係、ユーザーへの割り当てをテーブルで管理し、
-RLS ポリシーは操作に必要な権限名を判定する方式です。
-ロールに含める権限は `role_permissions` のデータ変更で表現でき、
-ポリシーは `document.read` などの安定した権限名だけを参照します。
+This approach stores roles, permissions, their relationships, and user
+assignments in tables. RLS policies check the stable permission name required
+for an operation. Changes to the permissions included in a role can be
+represented by changing `role_permissions` data, while policies refer only to
+stable permission names such as `document.read`.
 
-テナント分離は前提サンプルの `RESTRICTIVE` ポリシーが維持し、
-同一テナント内の操作権限を `PERMISSIVE` の RBAC ポリシーが決定します。
+The `RESTRICTIVE` policies from the prerequisite example maintain tenant
+isolation, and the `PERMISSIVE` RBAC policies determine which operations are
+allowed within the same tenant.
 
-実際の操作可否は、次の 3 つをすべて満たすかで決まります。
+Whether an operation is allowed is determined by satisfying all three of the
+following conditions:
 
 ```text
-SQL コマンドに対する DB 権限
-AND RESTRICTIVE RLS ポリシーによるテナント境界
-AND 対象コマンドに対応する PERMISSIVE RBAC ポリシー
+Database privileges for the SQL command
+AND tenant boundary enforced by RESTRICTIVE RLS policies
+AND the PERMISSIVE RBAC policy for the target command
 ```
 
-DB 権限と RLS ポリシーは、それぞれ別の役割を持ちます。
+Database privileges and RLS policies serve different purposes:
 
-- `GRANT` は、`app_runtime` がテーブルに対して SQL コマンドを実行できるかを決めます。
-- テナントポリシーは、どのテナントの行を操作対象にできるかを決めます。
-- RBAC ポリシーは、そのテナント内のどの操作を現在のユーザーに許可するかを決めます。
+- `GRANT` determines whether `app_runtime` can execute an SQL command on a table.
+- Tenant policies determine which tenant's rows may be targeted.
+- RBAC policies determine which operations the current user may perform within
+  that tenant.
 
-RBAC の権限があっても SQL コマンドの権限は自動的に付与されません。
-また、SQL 権限があっても RLS を迂回できません。
+Having RBAC permission does not automatically grant the SQL command privilege.
+Likewise, having an SQL privilege does not allow RLS to be bypassed.
 
-## データモデルとキー
+## Data model and keys
 
-ここで扱うロールは、PostgreSQL のロールではなくアプリケーション固有のデータです。
+The roles discussed here are application-specific data, not PostgreSQL roles.
 
 ```mermaid
 erDiagram
@@ -175,91 +190,96 @@ erDiagram
     }
 ```
 
-| テーブル | 範囲 | 用途 |
+| Table | Scope | Purpose |
 |---|---|---|
-| `roles` | 共通 | アプリケーションロールを定義する |
-| `permissions` | 共通 | 安定した権限名を定義する |
-| `role_permissions` | 共通 | ロールと権限を対応付ける |
-| `user_roles` | テナント固有 | ユーザーにロールを割り当てる |
+| `roles` | Shared | Define application roles |
+| `permissions` | Shared | Define stable permission names |
+| `role_permissions` | Shared | Associate roles with permissions |
+| `user_roles` | Tenant-specific | Assign roles to users |
 
-1 ユーザーに複数のロールを割り当てられます。
-いずれかのロールに対象の権限が含まれていれば、その権限を持つものとします。
-拒否権限は設けないため、権限は追加される方向だけで合算します。
+Multiple roles can be assigned to a single user. If any of the assigned roles
+contains the requested permission, the user is considered to have it. Because no
+deny permissions are provided, permissions are combined only additively.
 
-### 権限名
+### Permission names
 
-ポリシーはロール名ではなく、安定した権限名を参照します。
-これにより、`role_permissions` を変更すれば RLS ポリシーを書き換えずにロールの権限内容を変更できます。
+Policies refer to stable permission names rather than role names. This allows the
+contents of a role to be changed by modifying `role_permissions`, without
+rewriting RLS policies.
 
-このサンプルでは対象テーブルが少ないため、`document.read` のように
-ドメイン名とテーブル操作を組み合わせた権限名にしています。
-これは RBAC の仕組みを確認するための単純な粒度です。
-実際のアプリケーションでは、データベースのテーブル構造ではなく、
-業務上のドメイン境界、ユースケース、またはユーザーが実行する操作を基準に権限を設計します。
+Because this example uses only a few target tables, permission names combine a
+domain name and a table operation, such as `document.read`. This is a simple
+granularity intended to demonstrate RBAC. In a real application, design
+permissions around business-domain boundaries, use cases, or user operations
+rather than the database table structure.
 
-たとえば、文書ドメインの中で公開・承認・共有・アーカイブなどの責務が異なる場合は、
-`document.publish` や `document.approve` のような権限名を検討します。
-内部テーブルを正規化・分割しても同じ業務操作の権限名を維持でき、
-複数テーブルをまたぐ操作では権限を個別の SQL コマンドではなくユースケース単位で定義できます。
-一方、権限を細かくしすぎるとロール割り当てとポリシーの管理が複雑になるため、
-認可判断が必要な実際の境界に合わせます。
+For example, if the document domain has distinct responsibilities for
+publishing, approving, sharing, and archiving, consider permission names such as
+`document.publish` and `document.approve`. The same business-operation permission
+names can be retained even when internal tables are normalized or split. For
+operations that span multiple tables, permissions can be defined by use case
+rather than by individual SQL command. On the other hand, overly granular
+permissions make role assignment and policy management more complex, so align
+them with the actual boundaries at which authorization decisions are required.
 
-| 権限 | 許可する操作 |
+| Permission | Allowed operation |
 |---|---|
-| `document.read` | `documents` の `SELECT` |
-| `document.create` | `documents` の `INSERT` |
-| `document.update` | `documents` の `UPDATE` |
-| `document.delete` | `documents` の `DELETE` |
-| `user.read` | `users` の `SELECT` |
-| `user.role.read` | 現在のテナント内にあるすべてのロール割り当ての参照 |
-| `user.role.assign` | 他ユーザーへのロールの追加と解除 |
+| `document.read` | `SELECT` on `documents` |
+| `document.create` | `INSERT` on `documents` |
+| `document.update` | `UPDATE` on `documents` |
+| `document.delete` | `DELETE` on `documents` |
+| `user.read` | `SELECT` on `users` |
+| `user.role.read` | Read all role assignments in the current tenant |
+| `user.role.assign` | Add and remove roles assigned to other users |
 
-シードデータでは、次のアプリケーションロールを定義します。
+The seed data defines the following application roles.
 
-| ロール | 権限 |
+| Role | Permissions |
 |---|---|
 | `reader` | `document.read` |
-| `editor` | `document.read`、`document.create`、`document.update` |
-| `admin` | サンプルの全権限 |
+| `editor` | `document.read`, `document.create`, `document.update` |
+| `admin` | All permissions in the example |
 
-自分のロール割り当てを参照する場合は `user.role.read` を必要としません。
-`user.role.assign` は他ユーザーの割り当てだけを変更でき、実行ユーザー自身の割り当ては変更できません。
-したがって、`admin` は他ユーザーに `admin` を付与できますが、
-自身のロール割り当てはこのポリシーから変更できません。
+Reading one's own role assignments does not require `user.role.read`.
+`user.role.assign` can change only other users' assignments; it cannot change the
+executing user's own assignment. Therefore, an `admin` can grant `admin` to
+another user, but cannot change their own role assignment through this policy.
 
-## RLS ポリシー
+## RLS policies
 
-### テーブル単位の CRUD 制御
+### Table-level CRUD control
 
-このサンプルでは、PostgreSQL の DB 権限と RLS ポリシーを組み合わせて CRUD を制御します。
+This example combines PostgreSQL database privileges with RLS policies to control
+CRUD operations.
 
-| テーブル | `SELECT` | `INSERT` | `UPDATE` | `DELETE` |
+| Table | `SELECT` | `INSERT` | `UPDATE` | `DELETE` |
 |---|---|---|---|---|
-| `tenants` | `app_runtime` に権限なし | なし | なし | なし |
-| `users` | `user.read` | なし | なし | なし |
-| `documents` | `document.read`、または所有者 | `document.create`、または所有者 | `document.update`、または所有者 | `document.delete`、または所有者 |
-| `roles` | SQL の `SELECT` 権限 | なし | なし | なし |
-| `permissions` | SQL の `SELECT` 権限 | なし | なし | なし |
-| `role_permissions` | SQL の `SELECT` 権限 | なし | なし | なし |
-| `user_roles` | 自分の割り当て、または `user.role.read` | `user.role.assign` かつ他ユーザー | なし | `user.role.assign` かつ他ユーザー |
+| `tenants` | No privilege for `app_runtime` | None | None | None |
+| `users` | `user.read` | None | None | None |
+| `documents` | `document.read` or owner | `document.create` or owner | `document.update` or owner | `document.delete` or owner |
+| `roles` | SQL `SELECT` privilege | None | None | None |
+| `permissions` | SQL `SELECT` privilege | None | None | None |
+| `role_permissions` | SQL `SELECT` privilege | None | None | None |
+| `user_roles` | Own assignment or `user.role.read` | `user.role.assign` and another user | None | `user.role.assign` and another user |
 
-各操作に対応するポリシーは次のとおりです。
+The policies corresponding to each operation are as follows:
 
-| ポリシー | 動作 |
+| Policy | Behavior |
 |---|---|
-| `documents_select` | `USING` で `app.has_permission('document.read')` を確認する |
-| `documents_insert` | `WITH CHECK` で `app.has_permission('document.create')` を確認する |
-| `documents_update` | `USING` と `WITH CHECK` の両方で `document.update` を確認する |
-| `documents_delete` | `USING` で `document.delete` を確認する |
-| `documents_owner_access` | `created_by` が現在のユーザーと一致する行のすべての操作を許可する |
-| `users_select` | `USING` で `user.read` を確認する |
-| `user_roles_select` | 自分の割り当て、または `user.role.read` を許可する |
-| `user_roles_insert` | `user.role.assign` があり、対象が他ユーザーなら許可する |
-| `user_roles_delete` | `user.role.assign` があり、対象が他ユーザーなら許可する |
+| `documents_select` | Checks `app.has_permission('document.read')` in `USING` |
+| `documents_insert` | Checks `app.has_permission('document.create')` in `WITH CHECK` |
+| `documents_update` | Checks `document.update` in both `USING` and `WITH CHECK` |
+| `documents_delete` | Checks `document.delete` in `USING` |
+| `documents_owner_access` | Allows all operations on rows whose `created_by` matches the current user |
+| `users_select` | Checks `user.read` in `USING` |
+| `user_roles_select` | Allows own assignments or `user.role.read` |
+| `user_roles_insert` | Allows `user.role.assign` when the target is another user |
+| `user_roles_delete` | Allows `user.role.assign` when the target is another user |
 
-`documents` の CRUD ポリシーは次のとおりです。
-前提の `RESTRICTIVE` テナントポリシーは残し、テナント内のすべてを許可する
-`documents_tenant_access` だけを削除して RBAC の `PERMISSIVE` ポリシーへ置き換えます。
+The CRUD policies for `documents` are defined as follows. Keep the prerequisite
+`RESTRICTIVE` tenant policies and remove only `documents_tenant_access`, which
+allows everything within the tenant, replacing it with `PERMISSIVE` RBAC
+policies.
 
 ```sql
 DROP POLICY documents_tenant_access ON app.documents;
@@ -302,26 +322,29 @@ USING (created_by = app.get_current_user_id())
 WITH CHECK (created_by = app.get_current_user_id());
 ```
 
-`documents.created_by` は、現在のユーザーが対象行の所有者かを判定するために使用します。
-所有者は操作別の RBAC 権限がなくても、自分の行に対する CRUD が許可されます。
-RBAC と所有者判定は別々の `PERMISSIVE` ポリシーとして `OR` で合成されます。
-既存行の参照、更新後の値、挿入値の判定は、
-前提のサンプルで扱う PostgreSQL の `USING` と `WITH CHECK` の挙動に従います。
+`documents.created_by` identifies whether the current user owns a target row.
+Owners are allowed CRUD on their own rows even without the operation-specific
+RBAC permission. RBAC and owner checks are combined with `OR` as separate
+`PERMISSIVE` policies. Authorization of existing rows, updated values, and
+inserted values follows the `USING` and `WITH CHECK` behavior described in the
+prerequisite example.
 
-ロール割り当ての変更は `INSERT` と `DELETE` だけで表現します。
-`app_runtime` には `user_roles` の `UPDATE` 権限を付与しないため、
-対象ユーザーとロールを 1 文で変更するためのポリシーを別途設ける必要がありません。
+Role-assignment changes are represented only by `INSERT` and `DELETE`. Because
+`app_runtime` is not granted `UPDATE` on `user_roles`, no separate policy is
+needed to change the target user and role in a single statement.
 
-### 権限判定
+### Permission checks
 
-`app.has_permission(text)` は、次の関係をたどって要求された権限が存在するかを確認します。
+`app.has_permission(text)` follows these relationships to check whether the
+requested permission exists:
 
 ```text
 user_roles -> role_permissions -> permissions
 ```
 
-`user_roles` は `app.get_current_tenant_id()` と `app.get_current_user_id()` の両方で絞り込みます。
-`EXISTS` を使い、割り当てられたロールのいずれかに要求された権限があれば `true` を返します。
+`user_roles` is filtered using both `app.get_current_tenant_id()` and
+`app.get_current_user_id()`. It uses `EXISTS` and returns `true` if any assigned
+role contains the requested permission.
 
 ```sql
 CREATE FUNCTION app.get_current_user_id()
@@ -352,35 +375,36 @@ AS $function$
 $function$;
 ```
 
-`user_roles` の `SELECT` ポリシーからこの関数を呼び出すため、
-関数が `app_runtime` の権限で同じテーブルを参照すると、同じポリシーを再帰的に評価する可能性があります。
-そのため、検討中の SQL では `app.has_permission(text)` を `SECURITY DEFINER` とし、
-所有者を `app_owner` に設定しています。
+This function is called from the `SELECT` policy on `user_roles`. If the
+function accessed the same table with `app_runtime` privileges, it could
+recursively evaluate the same policy. For this reason, the SQL under
+consideration defines `app.has_permission(text)` as `SECURITY DEFINER` and sets
+its owner to `app_owner`.
 
-この方式は、次の条件に依存します。
+This approach depends on the following conditions:
 
-| 条件 | 目的 |
+| Condition | Purpose |
 |---|---|
-| `app_owner` が `user_roles` を所有する | `SECURITY DEFINER` 関数が所有者権限で割り当てを参照し、`user_roles` のポリシーを再帰的に評価せずに権限を判定できるようにする |
-| `user_roles` では RLS を有効にするが、`FORCE ROW LEVEL SECURITY` は設定しない | 通常の `app_runtime` には RLS を適用しつつ、所有者として実行される権限判定関数には全割り当てを参照させる |
-| `app_runtime` はテーブル所有者ではなく、`BYPASSRLS` も持たない | アプリケーション接続が関数を経由せずに RLS を迂回して `user_roles` を直接参照できないようにする |
-| 関数の `search_path` を固定する | `SECURITY DEFINER` で実行中の名前解決を呼び出し元の環境に依存させず、別スキーマの同名オブジェクトを使われないようにする |
-| 関数内でオブジェクト名をスキーマ修飾する | 固定した `search_path` に加えて参照先を明示し、意図しない関数・テーブルへ解決される経路を減らす |
-| `PUBLIC` から関数の `EXECUTE` 権限を剥奪する | 所有者権限で割り当てを参照できる関数を、権限を明示していない DB ロールから実行できないようにする |
-| `app_runtime` に `EXECUTE` 権限を明示的に付与する | RLS ポリシーから権限判定を実行するために必要なロールだけへ呼び出しを限定する |
+| `app_owner` owns `user_roles` | Allows the `SECURITY DEFINER` function to read assignments with owner privileges and determine permissions without recursively evaluating the `user_roles` policy |
+| RLS is enabled on `user_roles`, but `FORCE ROW LEVEL SECURITY` is not set | Applies RLS to ordinary `app_runtime` access while allowing the function executed as the owner to read all assignments |
+| `app_runtime` is not the table owner and does not have `BYPASSRLS` | Prevents the application connection from bypassing RLS and directly reading `user_roles` without going through the function |
+| Fix the function's `search_path` | Prevents name resolution during `SECURITY DEFINER` execution from depending on the caller's environment or using same-named objects in another schema |
+| Schema-qualify object names inside the function | Explicitly identifies references in addition to the fixed `search_path`, reducing paths that could resolve to unintended functions or tables |
+| Revoke `EXECUTE` on the function from `PUBLIC` | Prevents database roles without explicitly granted privileges from executing a function that can read assignments with owner privileges |
+| Explicitly grant `EXECUTE` to `app_runtime` | Limits invocation to only the role needed to perform permission checks from RLS policies |
 
-`SECURITY DEFINER` 自体が RLS を迂回するわけではありません。
-この例では、関数所有者が `user_roles` の所有者であり、そのテーブルに `FORCE RLS` がないため、
-関数から割り当てを参照できます。
-所有者や `FORCE RLS` の構成を変更する場合は、権限判定方法も再検討する必要があります。
+`SECURITY DEFINER` itself does not bypass RLS. In this example, the function
+owner owns `user_roles`, and that table does not have `FORCE RLS`, so the function
+can read assignments. If the owner or `FORCE RLS` configuration changes, the
+permission-checking method must be reconsidered.
 
-## DB ロールと接続コンテキスト
+## Database roles and connection context
 
-前提のテナント分離サンプルと同じ `app_owner` と `app_runtime` を使用します。
-ユーザーごとの PostgreSQL ロールは作成しません。
+Use the same `app_owner` and `app_runtime` as in the prerequisite tenant-isolation
+example. Do not create a PostgreSQL role for each user.
 
-テナント分離のサンプルでは、トランザクション開始時に `app.tenant_id` を設定します。
-RBAC では、同じトランザクション内でさらに `app.user_id` を設定します。
+The tenant-isolation example sets `app.tenant_id` at the start of a transaction.
+RBAC additionally sets `app.user_id` within the same transaction.
 
 ```sql
 BEGIN;
@@ -392,33 +416,36 @@ SET LOCAL app.user_id = '10000000-0000-0000-0000-000000000001';
 COMMIT;
 ```
 
-権限判定関数は両方の値を使用します。
-ユーザー ID が未設定の場合や、テナントとユーザーの組み合わせに対応するロール割り当てがない場合は、
-RBAC の権限を持たないものとして扱います。
+The permission-checking function uses both values. If the user ID is unset, or if
+there is no role assignment for the tenant and user combination, the user is
+treated as having no RBAC permissions.
 
-`SET LOCAL` は値の有効期間を制御しますが、その値の真正性は保証しません。
-認証済みのコンテキスト値を正しく設定する責任はアプリケーションにあります。
-コネクションプールとカスタム設定の信頼境界は、前提のテナント分離サンプルで説明しています。
+`SET LOCAL` controls the lifetime of a value but does not guarantee its
+authenticity. The application is responsible for correctly setting the
+authenticated context values. The connection-pool and custom-setting trust
+boundaries are explained in the prerequisite tenant-isolation example.
 
-## キー設計の検討
+## Key design considerations
 
-`tenants`、`users`、`documents` のキー設計は、
-[テナント分離のサンプル](../tenant-isolation/README.md#キー設計の検討)をそのまま使用します。
-RBAC で追加するキーは、次の構成です。
+The key design for `tenants`, `users`, and `documents` is taken directly from the
+[tenant-isolation example](../tenant-isolation/README.md#key-design-considerations).
+The keys added for RBAC have the following structure:
 
-- `user_roles` の主キーは `(tenant_id, user_id, role_id)` とする
-- `(tenant_id, user_id)` から `users` の複合主キーを参照する
-- `role_id` から共通の `roles` を参照する
-- `role_permissions` の主キーは `(role_id, permission_id)` とする
-- ロール名と権限名はそれぞれ共通マスタ内で一意にする
+- The primary key of `user_roles` is `(tenant_id, user_id, role_id)`.
+- `(tenant_id, user_id)` references the composite primary key of `users`.
+- `role_id` references the shared `roles` table.
+- The primary key of `role_permissions` is `(role_id, permission_id)`.
+- Role names and permission names are each unique within their shared master
+  table.
 
-`user_roles` はテナント ID を持つため、ユーザーへの割り当てが同じテナント内の
-`users` を参照することを外部キーで保証できます。
-ロールと権限の定義は共通ですが、ユーザーへの割り当てはテナント固有です。
+Because `user_roles` contains a tenant ID, a foreign key can ensure that a user's
+assignment references `users` in the same tenant. Role and permission definitions
+are shared, while assignments to users are tenant-specific.
 
-## インデックスの検討
+## Index considerations
 
-権限判定は、次の主キー関係を使う存在確認です。
+The permission check is an existence test that uses these primary-key
+relationships:
 
 ```text
 user_roles (tenant_id, user_id, role_id)
@@ -426,41 +453,45 @@ role_permissions (role_id, permission_id)
 permissions (name)
 ```
 
-`EXISTS` は存在確認の意図を表現し、最初の一致で探索を終了できますが、
-`JOIN` や集計より常に高速とは限りません。
-実データを用いて、インデックスの利用状況、関数の呼び出し回数、`InitPlan`、対象行数を
-`EXPLAIN (ANALYZE, BUFFERS)` で確認します。
+`EXISTS` expresses the intent of an existence test and can stop at the first
+match, but it is not always faster than a `JOIN` or aggregation. Use real data to
+check index usage, function-call counts, `InitPlan`, and the number of target rows
+with `EXPLAIN (ANALYZE, BUFFERS)`.
 
-逆引きインデックスは、読み取り性能への効果と書き込みコストを測定して必要なものだけを残します。
-`EXPLAIN ANALYZE` はクエリを実際に実行するため、
-更新系の確認はトランザクション内で実行し、`ROLLBACK` してください。
+Measure the effect of reverse-lookup indexes on read performance and their write
+cost, and retain only the necessary indexes. `EXPLAIN ANALYZE` actually executes
+the query, so run checks for data-modifying statements inside a transaction and
+`ROLLBACK`.
 
-## データ所有者のアクセス
+## Data-owner access
 
-この節では、データ所有者が所有する行に限り、ロールの権限に関係なく CRUD を実行できる構成を扱います。
-したがって、この設計ではロールの付与・解除や `document.delete` 権限の有無だけでは、
-所有者の削除可否を変えられません。
-ここでの「所有者」は `documents.created_by` が現在のユーザー ID と一致するユーザーと定義します。
-`created_by` を所有者として使うのは検討を単純にするためであり、作成者と所有者を別の概念として扱う場合は
-`owner_user_id` などを別に設けます。
+This section covers a configuration in which data owners can perform CRUD
+regardless of role permissions, but only on rows they own. In this design,
+assigning or removing roles or granting the `document.delete` permission alone
+cannot change an owner's ability to delete. Here, an "owner" is a user whose ID
+matches `documents.created_by`. `created_by` is used as the owner to keep the
+example simple; when the creator and owner are separate concepts, add a separate
+field such as `owner_user_id`.
 
-所有者による許可は、次のように RBAC と加算します。
+Owner permission is added to RBAC as follows:
 
 ```text
-テナント境界
+Tenant boundary
 AND
 (
-  操作に必要な RBAC 権限
+  RBAC permission required for the operation
   OR
-  対象行の所有者
+  Owner of the target row
 )
 ```
 
-テナント境界は引き続き `RESTRICTIVE` ポリシーで必須とします。
-所有者による許可を `RESTRICTIVE` にすると、所有者でない行に対する `admin` などのロール権限まで
-制限してしまうため、所有者の条件も `PERMISSIVE` とします。
+The tenant boundary remains mandatory through a `RESTRICTIVE` policy. If owner
+permission were made `RESTRICTIVE`, it would also restrict role permissions such
+as `admin` from accessing rows owned by other users. The owner condition is
+therefore also `PERMISSIVE`.
 
-現行の SQL では、操作別 RBAC ポリシーに加えて次の所有者ポリシーを設定します。
+The current SQL configures the following owner policy in addition to the
+operation-specific RBAC policies:
 
 ```sql
 CREATE POLICY documents_owner_access
@@ -472,168 +503,190 @@ USING (created_by = app.get_current_user_id())
 WITH CHECK (created_by = app.get_current_user_id());
 ```
 
-このポリシーにより、`SELECT`、`INSERT`、`UPDATE`、`DELETE` は
-いずれも現在のユーザーが所有者であれば許可されます。
-ロールが必要な権限を持たなくても、所有者であることを理由に操作できます。
-所有者ポリシーと操作別の RBAC ポリシーは `OR` で合成されるため、
-「所有者である」または「操作権限を持つ」のどちらかを満たせば許可されます。
+This policy permits `SELECT`, `INSERT`, `UPDATE`, and `DELETE` whenever the
+current user is the owner. A user can perform these operations as the owner even
+without the required role permission. Because the owner policy and
+operation-specific RBAC policies are combined with `OR`, satisfying either
+"is the owner" or "has the operation permission" is sufficient.
 
-### ロールとの関係
+### Relationship to roles
 
-所有者による許可はロール権限より優先されるのではなく、アクセス可能な条件を追加する扱いです。
-したがって、次の結果になります。
+Owner permission does not take precedence over role permissions; it adds another
+condition under which access is allowed. This produces the following results:
 
-| 条件 | 権限がある場合 | 所有者の場合 |
+| Condition | When the user has the permission | When the user is the owner |
 |---|---|---|
-| 自分が所有する行を参照 | RBAC に必要な権限があれば許可 | `document.read` がなくても許可 |
-| 自分が所有する行を作成 | `document.create` があれば任意の同一テナントの作成者を指定して許可 | `document.create` がなくても、挿入後の所有者が自分なら許可 |
-| 自分が所有する行を更新 | `document.update` があれば許可 | `document.update` がなくても許可 |
-| 自分が所有する行を削除 | `document.delete` があれば許可 | `document.delete` がなくても許可 |
-| 他ユーザーが所有する行 | 操作別の RBAC 権限が必要 | 所有者ではないため許可を追加しない |
+| Read a row owned by the user | Allowed if the required RBAC permission exists | Allowed even without `document.read` |
+| Create a row owned by the user | Allowed with `document.create`, and any creator within the same tenant can be specified | Allowed without `document.create` if the user is the owner after insertion |
+| Update a row owned by the user | Allowed with `document.update` | Allowed even without `document.update` |
+| Delete a row owned by the user | Allowed with `document.delete` | Allowed even without `document.delete` |
+| Row owned by another user | Requires the operation-specific RBAC permission | Adds no permission because the user is not the owner |
 
-`reader` のロールを解除しても、自分が所有する行の CRUD は維持されます。
-したがって、所有者を無条件に CRUD 許可する設計では、削除権限はロールの追加・解除だけでは失われません。
-削除できなくなる主なケースは、次のいずれかです。
+Even after removing the `reader` role, a user retains CRUD access to rows they
+own. Thus, when owners are unconditionally allowed CRUD, delete access is not
+lost merely by adding or removing roles. A user's ability to delete is mainly lost
+in one of the following cases:
 
-- 所有者が別ユーザーへ変更され、削除に必要な RBAC 権限も持たない
-- `app.tenant_id` または `app.user_id` が未設定、または行と一致しない
-- 利用停止や行のロックを判定する `RESTRICTIVE` ポリシーを追加し、その必須条件を満たさない
-- `app_runtime` から `DELETE` の SQL 権限を剥奪する
-- 対象テーブルへ所有者例外を適用しない設計へ変更する
+- The owner is changed to another user and the current user lacks the required
+  RBAC permission for deletion.
+- `app.tenant_id` or `app.user_id` is unset or does not match the row.
+- A `RESTRICTIVE` policy is added to determine suspension or a row lock, and its
+  mandatory condition is not satisfied.
+- The SQL `DELETE` privilege is revoked from `app_runtime`.
+- The design is changed so the owner exception does not apply to the target
+  table.
 
-これらと、外部キーやトリガーによる削除失敗は区別します。
-後者は RLS 上の許可があっても、データ操作そのものが完了しないケースです。
+Distinguish these from failures caused by foreign keys or triggers. In those
+cases, the data operation itself does not complete even when RLS permits it.
 
-同様に、利用停止や権限停止などを所有者アクセスより優先させる「拒否」ルールはありません。
-そのような停止条件が必要な場合は、利用停止ユーザーでは必ず偽になる
-`RESTRICTIVE` ポリシーや認証時の接続拒否を別に設ける必要があります。
+Similarly, there is no "deny" rule that gives suspension or permission revocation
+precedence over owner access. If such suspension conditions are needed, provide a
+separate `RESTRICTIVE` policy that is always false for suspended users, or reject
+the connection during authentication.
 
-### 検討事項
+### Considerations
 
-| 観点 | 検討内容 |
+| Area | Consideration |
 |---|---|
-| 適用対象 | 現在の構成で所有者を定義できるのは `documents.created_by` のみです。`users`、`user_roles`、共通マスタへ同じ規則を適用するかをテーブルごとに決める必要があります |
-| 作成者と所有者 | `created_by` は履歴上の作成者を表す名前です。所有者変更が要件にある場合は、監査用の `created_by` と現在の所有者を別カラムへ分けます |
-| `INSERT` | `created_by = app.get_current_user_id()` の `WITH CHECK` が必要です。所有者を任意に設定できると、作成時に他ユーザーの所有権を付与できます |
-| `UPDATE` の `USING` | 更新前の所有者が現在のユーザーなら、自分の行を更新候補にできます。RBAC 権限がない場合、他ユーザーの行は更新対象になりません |
-| `UPDATE` の `WITH CHECK` | 更新後も自分が所有者である必要があります。所有者変更の権限を別途認めない限り、所有者自身による譲渡は拒否します |
-| 所有者の変更 | すべての所有者変更を禁止するか、`admin` などの管理権限を持つ場合だけ許可するかを決めます。所有者カラムへの `UPDATE` 権限を列単位で制限する方法も必要です |
-| `DELETE` | 所有者はロール権限なしで自分の行を削除できます。業務上削除禁止、論理削除、承認が必要なら所有者例外とは別の制約を設けます |
-| `user_roles` | `user_roles` の行を所有者アクセスとして扱うと、自分のロール割り当てを追加できる自己権限昇格になる可能性があります。この例では所有者例外を適用しません |
-| ロールの失効 | 所有者アクセスを残すため、ロール削除だけでは自分の行へのアクセスを停止できません。利用停止や全操作停止には別の必須条件が必要です |
-| テナント境界 | 所有者ポリシーはテナントポリシーの代わりではなく、`RESTRICTIVE` のテナント条件と必ず `AND` で組み合わせます |
-| SQL 権限 | RLS で所有者を許可しても、`app_runtime` に対象の SQL コマンド権限がなければ操作できません。無制限な CRUD とするなら既存の `SELECT`、`INSERT`、`UPDATE`、`DELETE` を維持します |
-| `RETURNING` と `SELECT` | `UPDATE` や `DELETE` で `RETURNING` された行を参照するには、所有者でも対応する `SELECT` ポリシーが必要です。`documents_owner_access` はその `SELECT` も含めます |
-| コンテキストの真正性 | `app.user_id` を任意に変更できる場合、任意の所有者になりすませます。認証済みのコンテキストを正しく設定することは所有者制御の前提です |
-| 外部キーとユーザー削除 | 所有者のユーザーが削除された場合、外部キー、移管、論理削除のいずれで行を維持するかを決めます |
-| 性能 | `created_by` による所有者検索をよく行う場合、`documents(tenant_id, created_by)` が利用されるかを実測して判断します |
+| Applicability | With the current structure, an owner can be defined only by `documents.created_by`. Determine separately for each table whether to apply the same rule to `users`, `user_roles`, and shared master tables. |
+| Creator and owner | `created_by` is named to represent the historical creator. If ownership transfer is required, separate the audit-oriented `created_by` field from a field for the current owner. |
+| `INSERT` | The `WITH CHECK` condition `created_by = app.get_current_user_id()` is required. If the owner can be set arbitrarily, another user can be granted ownership at creation time. |
+| `UPDATE` `USING` | If the current user owns the pre-update row, it is a candidate for the user to update. Without RBAC permission, rows owned by other users are not update targets. |
+| `UPDATE` `WITH CHECK` | The user must remain the owner after the update. Unless ownership transfer is separately authorized, transfer by the owner is rejected. |
+| Ownership changes | Decide whether to prohibit all ownership changes or allow them only with an administrative permission such as `admin`. Column-level restrictions on `UPDATE` of the owner column are also needed. |
+| `DELETE` | Owners can delete their own rows without a role permission. If deletion is prohibited by business rules, or logical deletion or approval is required, establish separate constraints from the owner exception. |
+| `user_roles` | Treating a `user_roles` row as owner-accessible could become privilege escalation by allowing the user to add their own role assignments. This example does not apply the owner exception. |
+| Role revocation | Because owner access remains, deleting a role alone cannot stop access to the user's own rows. Suspension or stopping all operations requires a separate mandatory condition. |
+| Tenant boundary | The owner policy does not replace the tenant policy; it must always be combined with the `RESTRICTIVE` tenant condition using `AND`. |
+| SQL privileges | Even if RLS permits the owner, the operation is unavailable unless `app_runtime` has the SQL privilege for the target command. Retain the existing `SELECT`, `INSERT`, `UPDATE`, and `DELETE` privileges if unrestricted CRUD is intended. |
+| `RETURNING` and `SELECT` | To read a row returned by `UPDATE` or `DELETE` using `RETURNING`, even the owner needs the corresponding `SELECT` policy. `documents_owner_access` includes that `SELECT`. |
+| Context authenticity | If `app.user_id` can be changed arbitrarily, a user can impersonate any owner. Correctly setting authenticated context is a prerequisite for owner control. |
+| Foreign keys and user deletion | Decide whether to preserve rows through foreign keys, reassignment, or logical deletion when the owner user is deleted. |
+| Performance | If owner lookups by `created_by` are frequent, measure whether `documents(tenant_id, created_by)` is used. |
 
-### 所有者アクセスのテスト項目
+### Owner-access test cases
 
-`05_tests.sql` では、少なくとも次を確認します。
+`05_tests.sql` verifies at least the following:
 
-- `reader` などのロールは、自分が所有しない行に対して従来の権限だけを持つ
-- ロールを持たないユーザーでも、自分が所有する行だけは参照・作成・更新・削除できる
-- 所有者は `document.read`、`document.create`、`document.update`、`document.delete` がなくても
-  自分の行を参照・更新・削除できる
-- 所有者は `created_by` に自分を指定した行だけを挿入できる
-- 所有者が他ユーザーの行を更新・削除できない
-- `UPDATE` 後に所有者を他ユーザーへ変更する操作が、想定したロール以外では拒否される
-- 同じユーザー ID を別テナントで使っている場合も、所有者判定だけでテナント境界を越えない
-- `admin` は所有者でない同一テナントの行も RBAC 権限で操作できる
-- `user_roles` から自分自身のロールを追加できず、所有者アクセスによって権限昇格しない
+- Roles such as `reader` have only their conventional permissions on rows not
+  owned by the user.
+- Even a user without a role can read, create, update, and delete only rows they
+  own.
+- An owner can read, update, and delete their own rows without
+  `document.read`, `document.create`, `document.update`, or `document.delete`.
+- An owner can insert only a row that specifies them as `created_by`.
+- An owner cannot update or delete another user's rows.
+- Attempts to change the owner to another user after `UPDATE` are rejected for
+  all roles except the one expected to be allowed.
+- Even when the same user ID is used in another tenant, the owner decision alone
+  does not cross the tenant boundary.
+- An `admin` can operate on rows in the same tenant that they do not own through
+  RBAC permissions.
+- Users cannot add their own roles through `user_roles`, so owner access does not
+  cause privilege escalation.
 
-所有者ポリシーは現在の SQL に適用済みです。
-作成者と所有者を分離するか、所有権を譲渡できる対象と経路をどうするかは未決事項として残します。
+The owner policy is already applied to the current SQL. Whether to separate the
+creator from the owner, and who may transfer ownership through which path,
+remain undecided.
 
-## テストデータと期待権限
+## Test data and expected permissions
 
-シードデータは同一テナント内の次の 4 ユーザーを使用します。
+The seed data uses the following four users within the same tenant.
 
-| ユーザー | ロール |
+| User | Role |
 |---|---|
 | Alice | `admin` |
 | Bob | `reader` |
 | Carol | `reader` + `editor` |
-| Eve | なし |
+| Eve | None |
 
-### ドキュメント操作
+### Document operations
 
-| 操作 | Alice | Bob | Carol | Eve |
+| Operation | Alice | Bob | Carol | Eve |
 |---|---|---|---|---|
-| `SELECT` | 同一テナント全件 | 同一テナント全件 | 同一テナント全件 | 自分の所有行だけ |
-| `INSERT` | 同一テナント内で許可 | 自分を所有者とする行だけ | 同一テナント内で許可 | 自分を所有者とする行だけ |
-| `UPDATE` | 同一テナント全件 | 自分の所有行だけ | 同一テナント全件 | 自分の所有行だけ |
-| `DELETE` | 同一テナント全件 | 自分の所有行だけ | 自分の所有行だけ | 自分の所有行だけ |
+| `SELECT` | All rows in the same tenant | All rows in the same tenant | All rows in the same tenant | Only owned rows |
+| `INSERT` | Allowed within the same tenant | Only rows owned by the user | Allowed within the same tenant | Only rows owned by the user |
+| `UPDATE` | All rows in the same tenant | Only owned rows | All rows in the same tenant | Only owned rows |
+| `DELETE` | All rows in the same tenant | Only owned rows | Only owned rows | Only owned rows |
 
-これらの結果は、`app.tenant_id` で選択した同一テナント内だけに適用します。
-テナント越境の動作は、この RBAC サンプルではなく前提のテナント分離サンプルで確認します。
+These results apply only within the same tenant selected by `app.tenant_id`.
+Cross-tenant behavior is tested by the prerequisite tenant-isolation example,
+not this RBAC example.
 
-### ロール割り当て
+### Role assignments
 
-| 操作 | 期待結果 |
+| Operation | Expected result |
 |---|---|
-| Alice が Bob にロールを付与する | 許可 |
-| Alice が Bob のロールを解除する | 許可 |
-| Alice が他ユーザーに `admin` を付与する | 許可 |
-| Alice が自身のロールを追加・解除する | 拒否 |
-| Bob が他ユーザーのロールを追加・解除する | 拒否 |
-| Bob が自身の割り当てを参照する | 許可 |
-| Bob が他ユーザーの割り当てを参照する | 拒否 |
-| Alice が現在のテナント内の全割り当てを参照する | 許可 |
+| Alice assigns a role to Bob | Allowed |
+| Alice removes Bob's role | Allowed |
+| Alice grants `admin` to another user | Allowed |
+| Alice adds or removes her own role | Denied |
+| Bob adds or removes another user's role | Denied |
+| Bob reads his own assignment | Allowed |
+| Bob reads another user's assignment | Denied |
+| Alice reads all assignments in the current tenant | Allowed |
 
-### コンテキストとコマンドの結果
+### Context and command results
 
-| 状態 | 期待結果 |
+| State | Expected result |
 |---|---|
-| `app.user_id` が未設定 | RBAC 権限判定は `false` で、所有者判定にも一致しない |
-| 対応するロール割り当てがない | RBAC 権限判定は `false` だが、自分が所有する行には所有者権限がある |
-| 未定義の権限名 | 権限判定は `false` |
-| コンテキスト値が不正な UUID | UUID 変換エラー |
-| `INSERT` が許可されない | RLS の `WITH CHECK` エラー |
-| `USING` で `UPDATE` または `DELETE` の対象が見えない | 対象 0 件 |
-| `COMMIT` または `ROLLBACK` 後 | トランザクション前のコンテキストに戻る |
+| `app.user_id` is unset | The RBAC permission check is `false`, and the owner check does not match |
+| No corresponding role assignment | The RBAC permission check is `false`, but owner permission applies to owned rows |
+| Undefined permission name | The permission check is `false` |
+| Invalid UUID in a context value | UUID conversion error |
+| `INSERT` is not allowed | RLS `WITH CHECK` error |
+| `UPDATE` or `DELETE` target is invisible in `USING` | Zero rows affected |
+| After `COMMIT` or `ROLLBACK` | Restores the context from before the transaction |
 
-アプリケーションでは、成功した対象 0 件と認可エラーを区別する必要があります。
-また、`RETURNING` や参照列によっては対応する `SELECT` 権限とポリシーも必要です。
-拒否されたコマンドがすべて同じ結果になるとは仮定せず、実際にアプリケーションが使用する SQL を確認します。
+The application must distinguish a successful zero-row result from an
+authorization error. Depending on `RETURNING` or referenced columns, the
+corresponding `SELECT` permission and policy may also be required. Do not assume
+that all denied commands produce the same result; verify the SQL actually used by
+the application.
 
-DB の詳細なエラー内容は、外部 API のクライアントへそのまま返さないでください。
+Do not return detailed database error messages directly to external API clients.
 
-## 動作確認結果
+## Test results
 
-[`05_tests.sql`](./sql/05_tests.sql) を実行した結果です。すべて想定どおりです。
+These are the results of running [`05_tests.sql`](./sql/05_tests.sql). All tests
+performed as expected.
 
-| # | 操作 | 結果 |
+| # | Operation | Result |
 |---|---|---|
-| 1 | テナント ID とユーザー ID を両方未設定、またはユーザー ID だけ設定して文書を参照 | RBAC 権限は `false` となり、`documents` は 0 件 |
-| 2 | Alice（`admin`）でユーザー、ロール割り当て、Bob 所有の文書を操作し、`Tenant B` の文書も参照 | 同一テナント内ではすべて成功。未定義権限は `false`、`Tenant B` の文書は 0 件 |
-| 3 | Bob（`reader`）で文書と自分のロール割り当てを操作 | `Tenant A` の文書はすべて参照可能。作成・更新・削除は自分が所有者の行だけ成功し、他人所有への変更は 0 件または RLS 違反 |
-| 4 | Carol（`reader` + `editor`）で文書を操作 | 参照・作成・更新は同一テナント全体で可能。削除は所有者ポリシーに一致する自分の行だけ成功 |
-| 5 | ロールなしの Eve で文書を操作 | `app.has_permission()` はすべて `false`。自分を `created_by` にした文書だけ CRUD が可能 |
-| 6 | Alice で Bob への `editor`・`admin` の追加・解除と、自分のロール割り当て変更を実行 | 他ユーザーへの追加・解除は成功。自分への追加・解除は拒否または 0 件、`user_roles` の `UPDATE` は SQL 権限で拒否 |
-| 7 | ユーザー ID を未設定、不正な UUID、存在しない UUID にして権限判定と文書参照を実行 | 未設定・存在しない ID は権限 `false`、文書 0 件。不正な UUID は変換エラー |
-| 8 | `SET LOCAL` のコンテキストを `ROLLBACK` 後に確認 | 次のトランザクションで `app.tenant_id` と `app.user_id` は未設定 |
-| 9 | `SET LOCAL` のコンテキストを `COMMIT` 後に同じ接続で確認 | 次のトランザクションで `app.tenant_id` と `app.user_id` は未設定 |
+| 1 | Read a document with both tenant ID and user ID unset, or with only the user ID set | RBAC permission is `false`, and `documents` returns zero rows |
+| 2 | As Alice (`admin`), operate on users, role assignments, and Bob-owned documents, and also read documents from `Tenant B` | All operations within the same tenant succeed. An undefined permission is `false`, and the `Tenant B` document returns zero rows |
+| 3 | As Bob (`reader`), operate on documents and his own role assignment | All `Tenant A` documents can be read. Creation, update, and deletion succeed only on owned rows; changes to others' rows affect zero rows or violate RLS |
+| 4 | As Carol (`reader` + `editor`), operate on documents | Read, create, and update are possible across the same tenant. Delete succeeds only on the user's own rows that match the owner policy |
+| 5 | As Eve, who has no role, operate on documents | All `app.has_permission()` checks are `false`. CRUD is possible only on documents with the user as `created_by` |
+| 6 | As Alice, add and remove `editor` and `admin` for Bob and attempt to change her own role assignment | Adding and removing other users' roles succeed. Adding or removing her own role is denied or affects zero rows; `UPDATE` on `user_roles` is denied by SQL privileges |
+| 7 | Run permission checks and read documents with an unset, invalid, or nonexistent UUID | Unset and nonexistent IDs produce `false` permissions and zero documents. An invalid UUID produces a conversion error |
+| 8 | Check the `SET LOCAL` context after `ROLLBACK` | `app.tenant_id` and `app.user_id` are unset in the next transaction |
+| 9 | Check the `SET LOCAL` context on the same connection after `COMMIT` | `app.tenant_id` and `app.user_id` are unset in the next transaction |
 
-実行方法：
+Run the tests with:
 
 ```sh
 ./run-tests.sh
 ```
 
-接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
-スクリプトは既存の `demo_authz_rbac` を削除してから再作成します。
+The connection host and user can be changed with `PGHOST` and `PGUSER`.
+The script drops and recreates the existing `demo_authz_rbac` database.
 
-`01_role.sql` と `02_tenant-isolation-schema.sql` はテナント分離のファイルのシンボリックリンクになっています。
+`01_role.sql` and `02_tenant-isolation-schema.sql` are symbolic links to the
+tenant-isolation files.
 
-## 未決事項
+## Open questions
 
-- 現在 `documents.created_by` で表している所有者を、`owner_user_id` と分離するか
-- `document.update` を持つロールが `created_by` まで変更できる現行構成に対し、
-  所有権変更を禁止するか、列権限または `document.owner.transfer` で分離するか
-- 利用停止や全操作停止を所有者アクセスより優先させる方法
-- PostgreSQL 19.0 で確認したほか、正式に対応する PostgreSQL のバージョン範囲
-- 実データに対するインデックスと権限判定方式の性能
+- Whether to separate the owner currently represented by `documents.created_by`
+  into `owner_user_id`
+- For a role with `document.update`, which can currently also change `created_by`,
+  whether to prohibit ownership transfer or separate it by column privileges or
+  `document.owner.transfer`
+- How to give suspension or a stop-all-operations condition precedence over owner
+  access
+- The supported PostgreSQL version range, in addition to the PostgreSQL 19.0
+  version used for testing
+- Index and permission-check performance against real data
 
-これらは要件や運用環境によって変わるため、別の構成も含めて検証が必要です。
+These choices depend on requirements and the operating environment, so
+alternative configurations must also be evaluated.

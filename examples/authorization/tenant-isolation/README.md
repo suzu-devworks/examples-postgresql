@@ -1,51 +1,59 @@
-# PostgreSQL の RLS によるテナント分離
+# Tenant Isolation with PostgreSQL RLS
 
-複数テナントが同じ PostgreSQL データベースを利用する場合に、行レベルセキュリティ
-（Row-Level Security、RLS）でテナントごとのデータを分離する方法を検討します。
+This example explores how to isolate data by tenant with Row-Level Security (RLS)
+when multiple tenants use the same PostgreSQL database.
 
-ここではテナント境界のみに着目します。同一テナント内のユーザーごとの認可や、テナント間のデータ共有は扱いません。
+It focuses only on tenant boundaries. Per-user authorization within a tenant and data sharing
+between tenants are outside its scope.
 
-## 基本方針
+## Basic Approach
 
-[認可パターン共通の基本方針](../README.md#基本方針)を前提とします。
+This example assumes the
+[common basic approach for authorization patterns](../README.md#basic-approach).
 
-- リクエストごとにトランザクション内で `app.tenant_id` を設定し、操作対象のテナントを表します。
-- 現在のテナントは自分のデータを参照・作成・更新・削除できますが、他テナントのデータにはアクセスできません。
-- `SELECT` による不可視化だけでなく、`INSERT`・`UPDATE` による越境や制約違反から他テナントのデータが
-  推測される経路も検討します。ただし、すべての情報漏洩経路を防ぐことは保証しません。
+- Set `app.tenant_id` within a transaction for each request to identify the target tenant.
+- The current tenant can read, create, update, and delete its own data, but cannot access other
+  tenants' data.
+- In addition to hiding rows from `SELECT`, consider cross-tenant writes through `INSERT` and
+  `UPDATE`, as well as ways constraint violations could reveal other tenants' data. This does not
+  guarantee protection against every information-leakage path.
 
-## 検討した方式
+## Approaches Considered
 
-| 方式 | メリット | デメリット | 判断 |
+| Approach | Advantages | Disadvantages | Decision |
 |---|---|---|---|
-| テナントごとに DB を分ける | 分離範囲とバックアップ単位を明確にできる | 接続、マイグレーション、テナント横断処理の管理が増える | 今回は対象外 |
-| テナントごとにスキーマを分ける | 1 つの DB でオブジェクトを分けられる | スキーマごとの権限・マイグレーション管理が増える。`search_path` だけでは分離できない | 今回は対象外 |
-| アプリケーションで絞り込む | 実装が単純でクエリごとに柔軟に制御できる | 条件の付け忘れや別の SQL 経路を DB 側で防げない | 単独では採用しない |
-| 同じ DB で RLS を使う | 共通 DB ロール、コネクションプール、テーブル構造を維持したまま DB 側でも境界を強制できる | テナント ID の設定・解除を正しく行うことが前提になる | 今回採用 |
+| Separate DB per tenant | Makes isolation boundaries and backup units clear | Requires more management of connections, migrations, and cross-tenant operations | Out of scope |
+| Separate schema per tenant | Separates objects within one DB | Requires per-schema permission and migration management. `search_path` alone does not provide isolation | Out of scope |
+| Filter in the application | Simple to implement and flexible for each query | The DB cannot prevent omitted filters or access through alternate SQL paths | Do not use alone |
+| Use RLS in the same DB | Enforces the boundary in the DB while retaining shared DB roles, connection pools, and table structures | Requires `tenant_id` to be set and cleared correctly | Adopted |
 
-### テナントごとに DB を分ける
+### Separate DB per Tenant
 
-DB 単位で接続先が分かれるため、バックアップや復旧をテナントごとに行いやすく、分離範囲も明確です。
-一方、接続先、マイグレーション、共有設定の管理がテナント数に応じて増えます。
-また、テナント横断の集計やデータ参照には、複数 DB をまたぐ仕組みが必要です。
+Separate connection targets make it easier to back up and restore each tenant independently and
+make the isolation boundary explicit. However, managing connection targets, migrations, and shared
+configuration grows with the number of tenants. Cross-tenant aggregation and data access also
+require mechanisms that span multiple databases.
 
-### テナントごとにスキーマを分ける
+### Separate Schema per Tenant
 
-1 つの DB 内でテナントごとにテーブル群を分けられ、DB 分離より接続管理を共通化しやすくなります。
-一方、スキーマごとの権限付与とマイグレーション管理が必要です。
-`search_path` は名前解決の仕組みであり、DB 権限と組み合わせないと分離の保証にはなりません。
+Separate tables can be maintained for each tenant within one DB, making connection management
+easier to share than with separate databases. However, permissions must be granted and migrations
+must be managed per schema. `search_path` only resolves names; it does not guarantee isolation
+without DB permissions.
 
-### アプリケーションで絞り込む
+### Filter in the Application
 
-すべてのクエリにテナント条件を付ける方式で、既存のデータ構造や DB 設定を大きく変えずに実装できます。
-ただし、条件の付け忘れや `JOIN`、管理機能など別の SQL 経路からの越境を DB 側では防げません。
-アプリケーション側の認可対策としては併用しますが、テナント境界の唯一の防御にはしません。
+This approach adds a tenant condition to every query and can be implemented without major changes
+to the existing data structure or DB configuration. However, the DB cannot prevent cross-tenant
+access caused by an omitted condition or by alternate SQL paths such as `JOIN` operations and
+administrative functions. Application-side filtering is used as an authorization measure alongside
+RLS, but not as the sole defense for the tenant boundary.
 
-この例では、共通スキーマとマイグレーションを維持できること、DB 側で条件の付け忘れを
-防げることを重視して RLS を採用します。アプリケーションでの絞り込みも併用できますが、
-RLS だけに依存せず、認証や入力検証などの既存の対策も引き続き必要です。
+This example adopts RLS because it can retain a shared schema and migrations while preventing
+omitted conditions at the DB layer. Application-side filtering can be used as well, but existing
+measures such as authentication and input validation are still required; RLS alone is not enough.
 
-## データモデルとキー
+## Data Model and Keys
 
 ```mermaid
 erDiagram
@@ -72,21 +80,22 @@ erDiagram
     }
 ```
 
-| テーブル | 役割 |
+| Table | Purpose |
 |---|---|
-| `tenants` | テナントの一覧を管理します |
-| `users` | テナントに属するユーザーを管理します |
-| `documents` | テナント分離を検証するデータを管理します |
+| `tenants` | Manages the tenant list |
+| `users` | Manages users belonging to tenants |
+| `documents` | Manages data used to verify tenant isolation |
 
-`users` と `documents` は、それぞれ `(tenant_id, id)` を主キーとします。
-`id` は UUID で、内部キーおよび Web API の識別子として共通利用し、別の公開 ID は設けません。
-UUID v4、v7 のどちらでも `uuid` 型へ格納できます。外部システムの ID を保持する場合は、別カラムを検討します。
-キー方式の比較と採用理由は、後述の[キー設計の検討](#キー設計の検討)を参照してください。
+Both `users` and `documents` use `(tenant_id, id)` as their primary key. `id` is a UUID shared as an
+internal key and a Web API identifier, with no separate public ID. Either UUID v4 or v7 can be stored
+in a `uuid` column. If an external system's ID must be retained, consider a separate column. For a
+comparison of key strategies and the rationale for this choice, see
+[Key Design Considerations](#key-design-considerations) below.
 
-## RLS ポリシー
+## RLS Policies
 
-`users` と `documents` で RLS を有効にし、現在のテナントと行の `tenant_id` が一致することを
-`RESTRICTIVE` ポリシーで必須条件にします。
+RLS is enabled on `users` and `documents`, and a `RESTRICTIVE` policy requires the current tenant to
+match each row's `tenant_id`.
 
 ```sql
 CREATE POLICY documents_tenant_isolation ON app.documents
@@ -95,79 +104,83 @@ USING (tenant_id = app.get_current_tenant_id())
 WITH CHECK (tenant_id = app.get_current_tenant_id());
 ```
 
-PostgreSQL が行を許可するには、実行するロールと操作に適用されるポリシーについて、次の両方を満たす必要があります。
+For PostgreSQL to allow a row, both of the following conditions must be met for policies that apply
+to the executing role and operation:
 
 ```text
-PERMISSIVE ポリシーのどれかが真
+ANY PERMISSIVE policy is true
 AND
-RESTRICTIVE ポリシーがすべて真
+ALL RESTRICTIVE policies are true
 ```
 
-`RESTRICTIVE` ポリシーだけでは行を許可できないため、この例では条件をすべて許可する
-`true` の `PERMISSIVE` ポリシーも作成します。実際の判定では、次のポリシーが組み合わさります。
+A `RESTRICTIVE` policy alone cannot allow a row, so this example also creates a `PERMISSIVE` policy
+whose condition is `true` to allow all rows. The following policies are combined for the actual
+decision:
 
-| テーブル | ポリシー | 種類 | 対象 | 条件 |
+| Table | Policy | Type | Target | Condition |
 |---|---|---|---|---|
-| `users` | `users_tenant_isolation` | `RESTRICTIVE` | すべての操作 | `tenant_id` が現在のテナントと一致する |
+| `users` | `users_tenant_isolation` | `RESTRICTIVE` | All operations | `tenant_id` matches the current tenant |
 | `users` | `users_tenant_access` | `PERMISSIVE` | `SELECT` | `true` |
-| `documents` | `documents_tenant_isolation` | `RESTRICTIVE` | すべての操作 | `tenant_id` が現在のテナントと一致する |
-| `documents` | `documents_tenant_access` | `PERMISSIVE` | すべての操作 | `true` |
+| `documents` | `documents_tenant_isolation` | `RESTRICTIVE` | All operations | `tenant_id` matches the current tenant |
+| `documents` | `documents_tenant_access` | `PERMISSIVE` | All operations | `true` |
 
-したがって、実質的な条件は `PERMISSIVE` 条件の `true` と、`RESTRICTIVE` 条件の
-`tenant_id = app.get_current_tenant_id()` の両方を満たすことです。
-`PERMISSIVE` ポリシーが `true` でも、`RESTRICTIVE` ポリシーがテナント境界を強制します。
-テナント ID が未設定の場合は `app.get_current_tenant_id()` が `NULL` を返すため、一致する行はありません。
+The effective condition is therefore both the `PERMISSIVE` condition `true` and the `RESTRICTIVE`
+condition `tenant_id = app.get_current_tenant_id()`. Even when a `PERMISSIVE` policy is `true`, the
+`RESTRICTIVE` policy enforces the tenant boundary. If no tenant ID is set,
+`app.get_current_tenant_id()` returns `NULL`, so no rows match.
 
-### ユーザー権限のポリシーを追加する場合
+### Adding Per-User Authorization Policies
 
-`PERMISSIVE` ポリシーは `OR` で結合されます。そのため、広い `true` を残したまま
-ユーザーごとの条件を別の `PERMISSIVE` ポリシーとして追加しても、`true` と条件が `OR` で結合され、
-新しい条件による制限は効きません。
+`PERMISSIVE` policies are combined with `OR`. Therefore, adding a separate per-user condition as a
+`PERMISSIVE` policy while retaining the broad `true` policy combines the two with `OR`, and the new
+condition does not restrict anything.
 
-同一テナント内のユーザー権限を追加するときは、`users_tenant_access` または
-`documents_tenant_access` を適切な条件に置き換えます。すべての操作に必ず適用する条件は
-`RESTRICTIVE` ポリシーとして追加し、許可する条件の候補は `PERMISSIVE` ポリシーとして表現します。
+When adding per-user authorization within the same tenant, replace `users_tenant_access` or
+`documents_tenant_access` with an appropriate condition. Add conditions that must always apply to
+every operation as `RESTRICTIVE` policies, and express conditions that permit access as `PERMISSIVE`
+policies.
 
-### `USING` と `WITH CHECK`
+### `USING` and `WITH CHECK`
 
-`USING` は既存行を操作対象にできるか、`WITH CHECK` は書き込む値が許可されるかを判定します。
+`USING` determines whether an existing row can be targeted by an operation, while `WITH CHECK`
+determines whether written values are allowed.
 
-| 操作 | `USING` | `WITH CHECK` |
+| Operation | `USING` | `WITH CHECK` |
 |---|---|---|
-| `SELECT` | 参照する既存行を判定する | 使用しない |
-| `INSERT` | 使用しない | 新しく挿入する行を判定する |
-| `UPDATE` | 更新前の行を判定する | 更新後の行を判定する |
-| `DELETE` | 削除する既存行を判定する | 使用しない |
+| `SELECT` | Evaluates the existing row to read | Not used |
+| `INSERT` | Not used | Evaluates the newly inserted row |
+| `UPDATE` | Evaluates the row before the update | Evaluates the row after the update |
+| `DELETE` | Evaluates the existing row to delete | Not used |
 
-このため、他テナントの行を対象とする `UPDATE` や `DELETE` は `USING` で候補から除外され、0 件になります。
-一方、他テナントの行を `INSERT` する、または更新後の `tenant_id` を他テナントに変更する操作は
-`WITH CHECK` に違反し、エラーになります。
+Consequently, an `UPDATE` or `DELETE` targeting another tenant's row is excluded by `USING` and
+affects zero rows. In contrast, inserting another tenant's row or changing `tenant_id` to another
+tenant during an update violates `WITH CHECK` and produces an error.
 
-`UPDATE` の `WITH CHECK` を省略すると、そのポリシーの `USING` が更新後の行にも使われます。
-この例では読み取りと書き込みの判定を明確にするため、両方を明示しています。
-操作の内容によっては、必要な列の `SELECT` 権限と `SELECT` ポリシーも併せて必要です。
+If `WITH CHECK` is omitted from an `UPDATE` policy, that policy's `USING` condition is also used for
+the updated row. This example specifies both to make read and write decisions explicit. Depending on
+the operation, the required column-level `SELECT` privileges and a `SELECT` policy may also be
+needed.
 
-## DB ロールと接続コンテキスト
+## DB Roles and Connection Context
 
-| DB ロール | 役割 |
+| DB role | Purpose |
 |---|---|
-| `app_owner` | スキーマ・テーブルの所有者。ログイン不可 |
-| `app_runtime` | アプリケーションの接続に使用するログインロール |
+| `app_owner` | Owner of the schema and tables; cannot log in |
+| `app_runtime` | Login role used by the application to connect |
 
-検証では管理者から `SET ROLE app_runtime` で `app_runtime` ロールに切り替えます。
-実際の接続で使う場合は、パスワードなどの認証方法を別途設定してください。
-`app_runtime` には `users` の `SELECT` と `documents` の
-`SELECT`・`INSERT`・`UPDATE`・`DELETE` のみを付与し、`tenants` への権限は付与しません。
-SQL 権限があっても RLS を満たさない行にはアクセスできず、RLS が許可しても SQL 権限がなければ操作できません。
+For verification, an administrator switches to `app_runtime` with `SET ROLE app_runtime`. To use it
+for a real connection, configure an authentication method such as a password separately.
+`app_runtime` receives only `SELECT` on `users` and `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on
+`documents`; it receives no privileges on `tenants`. SQL privileges do not provide access to rows
+that RLS denies, and RLS permissions do not allow an operation without the required SQL privileges.
 
-スーパーユーザーと `BYPASSRLS` を持つロールは RLS を迂回します。テーブル所有者も通常は迂回します。
-`app_owner` はスキーマとテーブルの管理専用で、アプリケーションには使いません。
-テーブル所有者にも RLS を適用したい場合は、`FORCE ROW LEVEL SECURITY` を指定します。
-通常、そこまで制限するケースは少ないです。
-アプリケーションには、RLS を迂回できない `app_runtime` を使います。
+Superusers and roles with `BYPASSRLS` bypass RLS. Table owners also normally bypass it. `app_owner` is
+used only to manage schemas and tables, not by the application. To apply RLS to table owners as
+well, specify `FORCE ROW LEVEL SECURITY`. This level of restriction is rarely needed. The
+application uses `app_runtime`, which cannot bypass RLS.
 
-アプリケーションは、トランザクションの開始時に、認証済みのテナント ID を PostgreSQL の設定パラメータ
-（カスタム設定）に設定します。
+At the start of a transaction, the application sets the authenticated tenant ID in a PostgreSQL
+custom configuration parameter.
 
 ```sql
 BEGIN;
@@ -177,127 +190,141 @@ WHERE tenant_id = app.get_current_tenant_id();
 COMMIT;
 ```
 
-`SET LOCAL` はトランザクション終了時に元に戻るため、コネクションプールで別テナントの値が残る事故を防げます。
-`SET`（`LOCAL` なし）は使わないこと。未設定の場合、`app.get_current_tenant_id()` は `NULL` を返し、
-`RESTRICTIVE` ポリシーを満たさないため、何も参照・操作できません。
-空のテナント ID も `NULL` として扱い、不正な UUID はエラーになります。
+Because `SET LOCAL` is reset at the end of the transaction, it prevents a value for one tenant from
+remaining in a pooled connection for the next tenant. Do not use `SET` without `LOCAL`. If no value
+is set, `app.get_current_tenant_id()` returns `NULL`, which does not satisfy the `RESTRICTIVE`
+policy, so nothing can be read or modified. An empty tenant ID is also treated as `NULL`, and an
+invalid UUID produces an error.
 
-この設定値を DB は認証していません。`app_runtime` の権限で任意の SQL を実行できる相手は別のテナント ID を
-設定できます。アプリケーションが正しいテナントを設定することが信頼の前提であり、
-SQL インジェクションなどへの対策や、より強いコンテキスト検証は別途必要です。
+The DB does not authenticate this configuration value. Anyone who can execute arbitrary SQL with
+`app_runtime` privileges can set a different tenant ID. The trust assumption is that the application
+sets the correct tenant. Protection against SQL injection and stronger context validation must be
+provided separately.
 
-## キー設計の検討
+## Key Design Considerations
 
-ここでは、`id` を単一のサロゲートキーとして全テナントで一意にする方式と、
-`(tenant_id, id)` を主キーとする複合キー方式を比較します。
-複合キー方式でも `id` はアプリケーションで生成する UUID であり、`id` 単独の一意性を
-テナントごとに限定します。
+This section compares a globally unique `id` used as a single surrogate key against a composite key
+using `(tenant_id, id)`. With the composite-key approach, `id` is still an application-generated
+UUID, but its uniqueness is scoped to each tenant.
 
-| 観点 | 単一のサロゲートキー | `(tenant_id, id)` の複合キー |
+| Consideration | Single surrogate key | Composite `(tenant_id, id)` key |
 |---|---|---|
-| 識別 | `id` だけで行を識別できる | テナントコンテキストと `id` で行を識別する |
-| 参照 | クエリや外部キーを単純にできる | 参照する側にも `tenant_id` が必要になる |
-| 一意性 | 他テナントを含めて重複できない | 異なるテナント間では同じ `id` を使える |
-| インデックス | `id` だけの検索に適する | `tenant_id` から絞り込むアクセスに適する |
-| キーの管理 | OR マッパーなどに対応しやすい | 複合主キーへの対応や API・キャッシュのキー設計が必要 |
+| Identification | Identifies a row by `id` alone | Identifies a row by tenant context and `id` |
+| References | Simplifies queries and foreign keys | Requires `tenant_id` on the referencing side |
+| Uniqueness | Cannot be duplicated across any tenant | The same `id` can be used in different tenants |
+| Indexes | Suited to searches by `id` alone | Suited to access narrowed by `tenant_id` |
+| Key management | Easier to support with OR mappers and similar tools | Requires composite-primary-key support and careful API and cache key design |
 
-単一のサロゲートキーだけを主キーと外部キーに使う場合、`documents.tenant_id` と
-参照先の `users.tenant_id` が一致することを DB の外部キーでは確認できません。
-たとえば、`Tenant A` のドキュメントから `Tenant B` のユーザーを参照できてしまうため、
-一意制約 `UNIQUE (tenant_id, id)` を追加したうえで、外部キーにも両方の列を使う必要があります。
-全テナントで一意な `id` と併用する場合は、インデックスが増え、複合キーとの運用上の利点は薄くなります。
+If only a single surrogate key is used for primary and foreign keys, a DB foreign key cannot verify
+that `documents.tenant_id` matches the referenced `users.tenant_id`. For example, a `Tenant A`
+document could reference a `Tenant B` user. It would therefore be necessary to add the unique
+constraint `UNIQUE (tenant_id, id)` and use both columns in the foreign key. When combined with an
+`id` that is globally unique across tenants, this adds more indexes and diminishes the operational
+benefit of using a composite key.
 
-また、RLS は一意制約や外部キー制約を隠しません。全テナントで一意な ID や業務上の一意制約を使うと、
-重複時のエラー内容などから、他テナントに同じ値が存在することを推測できる場合があります。
-複合キーでは他テナントの値による重複エラーを避けられますが、処理時間や API のエラー応答など、
-別の経路の情報漏洩をなくすものではありません。
+RLS does not hide unique or foreign-key constraints. With globally unique IDs or business-level
+unique constraints, duplicate errors and similar responses may reveal that the same value exists
+for another tenant. Composite keys can prevent duplicate errors caused by another tenant's values,
+but do not eliminate information leakage through other paths, such as processing time or API error
+responses.
 
-この例では、次の理由から `users` と `documents` の主キーを `(tenant_id, id)` とします。
+This example uses `(tenant_id, id)` as the primary key for `users` and `documents` for the following
+reasons:
 
-- 参照整合性を `tenant_id` の境界と一致させられる。
-- 別テナントで同じ ID を使えるため、グローバルな一意制約による推測経路を減らせる。
-- RLS のテナント条件と、主キー・外部キー・検索条件の構造をそろえられる。
+- Referential integrity can be aligned with the `tenant_id` boundary.
+- Allowing the same ID in different tenants reduces inference paths from global uniqueness
+  constraints.
+- The tenant condition used by RLS can match the structure of primary keys, foreign keys, and
+  search conditions.
 
-代わりに、アプリケーションと API では `id` 単独をグローバルな識別子として扱えません。
-テナントコンテキストと組み合わせて識別し、キャッシュキーやメッセージにも両方を含めます。
-グローバルな公開 ID が要件である場合は、複合キーとは別に公開 ID を設け、漏洩可能性を含めて
-一意性とエラー応答を個別に設計します。テナントの移動はどちらの方式でも通常の更新ではなく、
-関連データと外部キーを含めた移行処理として扱います。
+In exchange, the application and API cannot treat `id` alone as a global identifier. Rows must be
+identified together with tenant context, and cache keys and messages must contain both. If a global
+public ID is required, provide one separately from the composite key and design uniqueness and error
+responses individually, accounting for possible leakage. Moving a tenant is a migration involving
+related data and foreign keys rather than a normal update, regardless of the key strategy.
 
-## インデックスの検討
+## Index Considerations
 
-RLS を有効にしても、テナント条件を支えるインデックスは自動作成されません。
-この例では、主キーと一意制約によって作成される B-tree インデックスを利用します。
+Enabling RLS does not automatically create indexes that support the tenant condition. This example
+uses the B-tree indexes created by primary keys and unique constraints.
 
-| インデックスを提供する制約 | 主な用途 |
+| Constraint providing the index | Main use |
 |---|---|
-| `tenants` の `PRIMARY KEY (id)` | `id` によるテナント参照 |
-| `users` の `PRIMARY KEY (tenant_id, id)` | テナント内のユーザー参照、`documents.created_by` の参照整合性確認 |
-| `users` の `UNIQUE (tenant_id, username)` | テナント内のユーザー名の検索と一意性確認 |
-| `documents` の `PRIMARY KEY (tenant_id, id)` | テナント条件による絞り込みと、テナント内のドキュメント参照 |
+| `PRIMARY KEY (id)` on `tenants` | Tenant lookup by `id` |
+| `PRIMARY KEY (tenant_id, id)` on `users` | User lookup within a tenant and referential integrity checks for `documents.created_by` |
+| `UNIQUE (tenant_id, username)` on `users` | Username lookup and uniqueness checks within a tenant |
+| `PRIMARY KEY (tenant_id, id)` on `documents` | Filtering by tenant and document lookup within a tenant |
 
-`tenant_id` と `id` を両方指定する検索では、複合インデックスの列順による性能差はほぼありません。
-RLS の条件と `WHERE`・`ORDER BY` を考慮してインデックスを設計するときは、基本的に `tenant_id` を先頭にします。
-`(tenant_id, id)` では、`id` を指定しないテナント内の一覧検索にもインデックスを利用できます。
-RLS は `tenant_id` 条件を自動適用しますが、アプリケーション側も検索意図を明確にするため条件を明示します。
+There is little performance difference from the column order of the composite index when both
+`tenant_id` and `id` are specified. When designing indexes for RLS conditions together with `WHERE`
+and `ORDER BY`, `tenant_id` is generally placed first. With `(tenant_id, id)`, the index can also be
+used for tenant-scoped list queries that do not specify `id`. RLS automatically applies the
+`tenant_id` condition, but the application also states it explicitly to make the search intent clear.
 
-追加候補は `documents(tenant_id, created_by)` です。
-現在の主キーは `created_by` を含まないため、ユーザーを削除・更新するときの外部キー参照確認や、
-作成者でドキュメントを検索するときに利用できます。
+One additional candidate is `documents(tenant_id, created_by)`. Because the current primary key does
+not include `created_by`, this index could support foreign-key reference checks when users are
+deleted or updated, as well as document searches by creator.
 
 ```sql
 CREATE INDEX ix_documents_tenant_created_by
     ON app.documents (tenant_id, created_by);
 ```
 
-このサンプルの最小構成では追加インデックスを作成しません。実運用では、代表的なデータ量で
-`EXPLAIN (ANALYZE, BUFFERS)` を実行し、検索性能、書き込みコスト、インデックス容量を確認して採用します。
-`tenant_id` を先頭にする方針も、実際のプランを根拠に必要性を判断します。
+This example's minimal configuration does not create the additional index. In production, run
+`EXPLAIN (ANALYZE, BUFFERS)` with representative data volumes and decide based on query performance,
+write cost, and index size. Also use the actual plan to determine whether `tenant_id` needs to come
+first.
 
-## 動作確認結果
+## Verification Results
 
-[04_tests.sql](./sql/04_tests.sql) を実行した結果です。すべて想定どおりです。
+These are the results of running [04_tests.sql](./sql/04_tests.sql). All behaved as expected.
 
-| # | 操作 | 結果 |
+| # | Operation | Result |
 |---|---|---|
-| 1 | テナント未設定で `documents` を `SELECT` | 0 件 |
-| 2 | `Tenant A` で `SELECT` | `Document A` だけが 1 件見える |
-| 3 | `Tenant A` で `Tenant B` の行を `UPDATE` | 0 件 |
-| 4 | `Tenant A` で `Tenant B` の行を `DELETE` | 0 件 |
-| 5 | `Tenant A` のコンテキストで `Tenant B` の行を `INSERT` | RLS 違反 |
-| 6 | `Tenant A` の行の `tenant_id` を `Tenant B` へ変更 | RLS 違反 |
-| 7 | `Tenant A` の行の作成者に `Tenant B` だけのユーザーを指定 | 外部キー違反 |
-| 8 | `Tenant A` の行を `INSERT` / `UPDATE` / `DELETE` | すべて成功し、`UPDATE` と `DELETE` は各 1 件 |
-| 9 | `Tenant B` で `SELECT` | `Document B` だけが 1 件見える |
-| 10 | 不正なテナント ID を設定 | UUID 変換エラー |
-| 11 | `ROLLBACK` 後に設定値を確認 | トランザクション前の未設定状態に戻る |
-| 12 | `COMMIT` 後に設定値を確認 | トランザクション前の未設定状態に戻る |
+| 1 | `SELECT` from `documents` with no tenant set | 0 rows |
+| 2 | `SELECT` as `Tenant A` | Only 1 row, `Document A`, is visible |
+| 3 | `UPDATE` a `Tenant B` row as `Tenant A` | 0 rows |
+| 4 | `DELETE` a `Tenant B` row as `Tenant A` | 0 rows |
+| 5 | `INSERT` a `Tenant B` row in a `Tenant A` context | RLS violation |
+| 6 | Change a `Tenant A` row's `tenant_id` to `Tenant B` | RLS violation |
+| 7 | Set a `Tenant B`-only user as the creator of a `Tenant A` row | Foreign-key violation |
+| 8 | `INSERT` / `UPDATE` / `DELETE` a `Tenant A` row | All succeed; `UPDATE` and `DELETE` each affect 1 row |
+| 9 | `SELECT` as `Tenant B` | Only 1 row, `Document B`, is visible |
+| 10 | Set an invalid tenant ID | UUID conversion error |
+| 11 | Check the setting after `ROLLBACK` | Returns to the unset state from before the transaction |
+| 12 | Check the setting after `COMMIT` | Returns to the unset state from before the transaction |
 
-シードでは異なるテナントで同じユーザー ID、ユーザー名、ドキュメント ID を使用しています。
-2 と 9 は、同じドキュメント ID の行がそれぞれのテナントだけから見えることも確認します。
+The seed data uses the same user ID, username, and document ID in different tenants. Tests 2 and 9
+also verify that rows with the same document ID are visible only from their respective tenants.
 
-実行手順：
+Run the tests with:
 
 ```sh
 ./run-tests.sh
 ```
 
-接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
-スクリプトは既存の `demo_authz_isolation` を削除してから再作成します。
+Change the target host and user with `PGHOST` and `PGUSER`. The script drops the existing
+`demo_authz_isolation` database and recreates it.
 
-## 未決事項
+## Open Questions
 
-- **テナントコンテキストの真正性**：`app.tenant_id` は認証情報ではないため、認証済みのテナントをどの層から
-  受け取り、SQL で任意に変更できないようにするか。
-- **ユーザーとテナントの対応**：ユーザーがテナントに所属していることをアプリケーションだけで検証するか、
-  DB 側でも `app.user_id` などを使って検証するか。また、同一テナント内の操作権限をどの方式で表現するか。
-- **管理・横断操作の境界**：`app_owner` やスーパーユーザーを使う管理処理、バックアップ、テナント横断集計、
-  テナント間共有をどのロール・経路・監査方法で行うか。
-- **ID と外部連携**：外部システムとの連携でグローバルな公開 ID や外部 ID が必要な場合、
-  どの値を API・メッセージ・キャッシュのキーに使うか。
-- **制約エラーと情報漏洩**：一意制約、外部キー、処理時間、件数などから他テナントのデータを推測できるか、
-  API では存在しないリソースと権限がないリソースを同じ応答へ統一するか。
-- **インデックスと性能**：実際のクエリ、データ量、並び順に対して `EXPLAIN (ANALYZE, BUFFERS)` を実行し、
-  `documents(tenant_id, created_by)` などの追加インデックスを採用するか。
+- **Tenant context authenticity**: Because `app.tenant_id` is not authentication information, which
+  layer should provide the authenticated tenant, and how can SQL prevent it from being changed
+  arbitrarily?
+- **Mapping users to tenants**: Should tenant membership be verified only by the application, or
+  also by the DB using a value such as `app.user_id`? How should operation permissions within the
+  same tenant be represented?
+- **Boundaries for administrative and cross-tenant operations**: Which roles, paths, and auditing
+  methods should be used for administrative operations with `app_owner` or a superuser, backups,
+  cross-tenant aggregation, and inter-tenant sharing?
+- **IDs and external integrations**: If integration with external systems requires a global public ID
+  or external ID, which value should be used as the API, message, and cache key?
+- **Constraint errors and information leakage**: Can other tenants' data be inferred from unique
+  constraints, foreign keys, processing time, row counts, or similar signals? Should the API return
+  the same response for a nonexistent resource and a resource without permission?
+- **Indexes and performance**: Should additional indexes such as
+  `documents(tenant_id, created_by)` be adopted based on `EXPLAIN (ANALYZE, BUFFERS)` for actual
+  queries, data volumes, and sort orders?
 
-これらは要件や運用環境によって変わるため、別の構成も含めて検証が必要です。
+These choices depend on requirements and the operating environment, so alternative configurations
+must also be verified.

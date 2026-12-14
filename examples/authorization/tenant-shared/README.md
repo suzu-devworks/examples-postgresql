@@ -1,147 +1,175 @@
-# テナント分離を前提としたテナント間共有
+# Cross-Tenant Sharing with Tenant Isolation
 
-複数テナントが同じ PostgreSQL データベースを利用する場合に、行レベルセキュリティ
-（Row-Level Security、RLS）でテナントごとのデータを分離しながら、特定のデータを別のテナントへ共有する方法を検討します。
+This example explores how to share selected data with another tenant while isolating
+tenant data through Row-Level Security (RLS) in a PostgreSQL database used by
+multiple tenants.
 
-このサンプルには、共有境界を検証する SQL と動作確認結果があります。
-この文書では、共有によるテナント境界の例外と、テナント内 RBAC を別の責務として扱います。
+The example includes SQL for validating sharing boundaries and the results of
+those checks. This document treats exceptions to tenant boundaries caused by
+sharing separately from RBAC within a tenant.
 
-親オブジェクトから権限を継承する方式は、別の [ReBAC の検討](../rebac/README.md)で扱います。
+The approach in which permissions are inherited from a parent object is covered
+in the separate [ReBAC example](../rebac/README.md).
 
-## 基本方針
+## Basic Approach
 
-[テナント分離のサンプル](../tenant-isolation/README.md)を前提とし、
-共有先テナントを明示的に記録する共有関係で、テナント境界を限定的に越えられるようにします。
+This example builds on the [tenant isolation example](../tenant-isolation/README.md).
+It permits limited exceptions to tenant boundaries through explicit sharing
+relationships that identify the destination tenant.
 
-テナント間共有には、次の方針を適用します。
+Cross-tenant sharing follows these rules:
 
-- 共有はテナント単位ではなく、対象データ単位で管理する
-- 共有先テナントには、許可する操作を明示する
-- 所有テナントだけが共有設定を作成・変更・解除できる
-- 共有されていないテナントからのデータ参照・変更は RLS で防ぐ
-- テナント内 RBAC と共有権限は別々に判定する
-- 共有の作成、承認、通知などの業務フローはアプリケーション側で管理する
+- Manage sharing per data item, not per tenant
+- Explicitly specify the operations permitted to the destination tenant
+- Allow only the owning tenant to create, modify, or revoke sharing settings
+- Use RLS to prevent unshared tenants from viewing or modifying data
+- Evaluate tenant-local RBAC and sharing permissions separately
+- Manage business workflows such as sharing creation, approval, and notification
+  in the application
 
-共有は、通常のテナント境界に対する例外です。
-したがって、共有判定の欠落による情報漏洩を防ぐため、共有関係の範囲を DB 側でも強制する価値があります。
+Sharing is an exception to the normal tenant boundary. Therefore, enforcing the
+scope of sharing relationships in the database is valuable for preventing
+information leaks when a sharing check is omitted.
 
-一方、細かな共有ルールまで RLS へ実装すると、アプリケーションとの責務が重複します。
-DB に置くのは、変更頻度が比較的低く、侵害時の影響が大きい共有境界に限定します。
+Implementing overly detailed sharing rules in RLS, however, duplicates
+application responsibilities. The database should enforce only the sharing
+boundary: a relatively infrequently changed boundary with a high impact if
+compromised.
 
-### 対象範囲
+### Scope
 
-このサンプルが扱う内容は次のとおりです。
+This example covers:
 
-- データと共有先テナントの直接的な共有関係
-- 共有先ごとの参照・更新権限
-- 親文書の共有を継承する `document_attachments`
-- 親文書を共有しても共有しない `document_comments`
-- 共有先による更新範囲を分離する `document_editable_content`
-- `RESTRICTIVE` なテナント分離ポリシーと共有ポリシーの組み合わせ
-- 共有設定の作成と解除に伴うアクセス可否の変化
-- 共有対象データに対する RLS の `USING` と `WITH CHECK`
-- 共有関係を使う RLS ポリシーのインデックスと実行計画
+- Direct sharing relationships between data and destination tenants
+- Read and update permissions per destination
+- `document_attachments` inheriting sharing from its parent document
+- `document_comments` not being shared even when the parent document is shared
+- Isolating the update scope for the destination tenant in
+  `document_editable_content`
+- Combining `RESTRICTIVE` tenant-isolation policies with sharing policies
+- Access changes when sharing settings are created or removed
+- RLS `USING` and `WITH CHECK` for shared data
+- Indexes and execution plans for RLS policies that use sharing relationships
 
-このサンプルでは次の内容を扱いません。
+This example does not cover:
 
-- 親オブジェクトから権限を継承する ReBAC
-- 共有の再委譲、多段階共有
-- 共有期限、承認フロー、通知、監査履歴
-- 列単位の更新制御
-- テナント検索やユーザー招待
-- ユーザーごとの PostgreSQL ロール
-- 認証、パスワード管理、共有設定を管理する UI や API
+- ReBAC that inherits permissions from a parent object
+- Resharing or multi-stage sharing
+- Expiration, approval workflows, notifications, or audit history
+- Column-level update control
+- Tenant search or user invitations
+- PostgreSQL roles per user
+- Authentication, password management, or a UI or API for managing sharing
+  settings
 
-### 最初に実装する範囲
+### Initial Implementation Scope
 
-複雑な共有機能を一度に実装せず、次の順序で検討します。
+Rather than implementing complex sharing features all at once, use the following
+sequence:
 
-1. 所有テナントと共有先テナントを表す直接共有
-2. 参照権限だけを持つ共有
-3. 所有テナント・共有先・未共有テナントのアクセス確認
-4. 添付ファイルだけが親文書の共有範囲を継承することの確認
-5. 共有解除後にアクセスできなくなることの確認
-6. `document_editable_content` だけに更新共有を追加する
+1. Direct sharing that represents the owning tenant and destination tenant
+2. Sharing that grants read permission only
+3. Access checks for the owning tenant, the destination tenant, and an unshared
+   tenant
+4. Verification that only attachments inherit the parent document's sharing
+   scope
+5. Verification that access is lost after sharing is revoked
+6. Addition of update sharing only to `document_editable_content`
 
-共有先が `documents` の列を自由に更新できる構成にはしません。
-他テナントから変更してよい値は `document_editable_content` へ分離し、
-`documents.title` や共有設定、所有者などの管理情報は所有テナントだけが変更できます。
-これにより、列ごとの更新制御を増やさず、テーブル単位の RLS と SQL 権限で更新範囲を表します。
+The destination tenant cannot freely update columns in `documents`. Values that
+another tenant may modify are separated into `document_editable_content`, while
+only the owning tenant can modify administrative information such as
+`documents.title`, sharing settings, and ownership. This represents the update
+scope through table-level RLS and SQL privileges without adding column-level
+update controls.
 
-### 前提となるテナント分離
+### Tenant Isolation Prerequisites
 
-[テナント分離のサンプル](../tenant-isolation/README.md)で定義する次の構成を前提とします。
+This example assumes the following configuration defined in the
+[tenant isolation example](../tenant-isolation/README.md):
 
-- 共有する `app_owner` と `app_runtime` の PostgreSQL ロール
-- `app` スキーマ
-- `tenants`、`users`、`documents` テーブル
-- `app.get_current_tenant_id()` 関数
-- テナント ID を含む複合キーと外部キー
-- トランザクション単位の `app.tenant_id` 設定
+- The shared `app_owner` and `app_runtime` PostgreSQL roles
+- The `app` schema
+- The `tenants`, `users`, and `documents` tables
+- The `app.get_current_tenant_id()` function
+- Composite keys and foreign keys that include the tenant ID
+- Transaction-level `app.tenant_id` settings
 
-共有対象となるテーブルでは、前提サンプルの厳密なテナント分離ポリシーを共有対応の境界へ置き換えます。
-DB ロールや接続コンテキストは変えません。
+For tables that can be shared, the strict tenant-isolation policies from the
+prerequisite example are replaced with shared boundaries. Database roles and
+connection context remain unchanged.
 
-## 認可の責務
+## Authorization Responsibilities
 
-共有先ユーザーの操作可否は、共有とテナント内権限の両方で決めます。
+Whether a destination-tenant user may perform an operation is determined by
+both sharing and tenant-local permissions.
 
 ```text
-SQL コマンドに対する DB 権限
-AND 所有テナントまたは有効な共有関係
-AND 共有先へ許可された操作
-AND テナント内で対象操作を行うユーザー権限
+Database privileges for the SQL command
+AND the owning tenant or a valid sharing relationship
+AND an operation permitted to the destination tenant
+AND user permission to perform the operation within the tenant
 ```
 
-共有権限は、テナント内 RBAC を置き換えません。
-たとえば、文書の参照が共有されていても、共有先テナントで文書を参照できないユーザーがアクセスできることにはしません。
+Sharing permissions do not replace tenant-local RBAC. For example, sharing a
+document for reading does not grant access to users in the destination tenant
+who are not allowed to read documents.
 
-| 判断 | 主な判定場所 | 理由 |
+| Decision | Primary decision point | Reason |
 |---|---|---|
-| 対象データが共有されているか | DB | 共有されていないテナントからのアクセスを防ぐ不変条件だから |
-| 共有先に許可する操作 | DB | 参照、更新などのテナント越境範囲を制限する上限だから |
-| テナント内のユーザー権限 | アプリケーションを基本とし、必要なら DB | テナント内 RBAC の変更頻度と脅威モデルに応じて選べるから |
-| 承認、通知、状態遷移 | アプリケーション | 業務ルールに密接で、変更頻度が高くなりやすいから |
+| Whether the data is shared | Database | This is an invariant that prevents access from unshared tenants |
+| Operations permitted to the destination | Database | This is the upper limit on cross-tenant operations such as reads and updates |
+| User permissions within the tenant | Primarily the application; the database if necessary | The choice depends on tenant-local RBAC's change frequency and threat model |
+| Approval, notification, and state transitions | Application | These are closely tied to business rules and tend to change frequently |
 
-DB の共有判定だけでは、すべての業務的な認可を表現できるわけではありません。
-アプリケーションでも、共有設定の管理権限や共有先ユーザーの操作権限を判定します。
+The database's sharing checks cannot express all business authorization rules.
+The application must also determine who may manage sharing settings and which
+operations destination-tenant users may perform.
 
-## 検討した方式
+## Considered Approaches
 
-| 方式 | メリット | デメリット | 判断 |
+| Approach | Advantages | Disadvantages | Decision |
 |---|---|---|---|
-| アプリケーションだけで共有を判定する | 業務ルールに合わせやすく、既存構成への影響が小さい | 別の SQL 経路や条件の付け忘れを DB 側で防げない | 単独では採用しない |
-| RLS ポリシーに共有先を直接記述する | 条件が固定なら単純に実装できる | 共有先や共有対象を変更するたびにポリシー変更が必要になる | 採用しない |
-| 共有テーブルを RLS の判定に使う | 共有設定をデータ変更で管理でき、DB 側でも境界を強制できる | 共有テーブル、ポリシー、インデックスの管理が増える | 共有境界に採用 |
+| Determine sharing only in the application | Easy to adapt to business rules; minimal impact on the existing architecture | The database cannot prevent omitted conditions or SQL executed through another path | Do not use alone |
+| Write destination tenants directly into RLS policies | Simple when the conditions are fixed | Every change to a destination or shared item requires a policy change | Do not use |
+| Use a sharing table in RLS checks | Sharing settings can be managed as data changes, and the database can enforce the boundary | More sharing tables, policies, and indexes to manage | Use for the sharing boundary |
 
-### アプリケーションだけで共有を判定する
+### Determine Sharing Only in the Application
 
-アプリケーションが共有関係を取得し、クエリへ共有条件を追加する方式です。
-単一のアクセス経路なら実装しやすい一方、条件の付け忘れや別経路からの SQL 実行を DB 側では防げません。
+In this approach, the application retrieves sharing relationships and adds
+sharing conditions to queries. It is easy to implement for a single access path,
+but the database cannot prevent an omitted condition or SQL executed through
+another path.
 
-アプリケーション側の判定は併用しますが、共有境界の唯一の防御にはしません。
-ただし、アクセス経路が 1 つに限定され、DB の利用者が十分に管理されている場合は、
-保守コストとの比較を行います。
+Application-side checks are still used, but they are not the sole defense for
+the sharing boundary. If all access is restricted to one path and database users
+are sufficiently controlled, this approach may be compared against its
+maintenance cost.
 
-### RLS ポリシーに共有先を直接記述する
+### Write Destination Tenants Directly into RLS Policies
 
-共有先テナントの ID を RLS ポリシーへ直接記述する方式です。
-共有先が固定された検証環境では単純ですが、共有設定を変更するたびに DDL が必要です。
+In this approach, destination tenant IDs are written directly into RLS policies.
+It is simple in a test environment with fixed destinations, but every sharing
+change requires DDL.
 
-共有対象と共有先をデータとして管理する設計とは相性が悪いため、このサンプルでは採用しません。
+This is incompatible with a design that manages shared items and destinations as
+data, so it is not used in this example.
 
-### 共有テーブルを RLS の判定に使う
+### Use a Sharing Table in RLS Checks
 
-共有対象、共有先テナント、許可する操作、有効状態を共有テーブルで管理し、
-RLS ポリシーが対応する共有関係の存在を判定する方式です。
+In this approach, the sharing table stores the shared item, destination tenant,
+permitted operations, and active state. RLS policies determine whether a
+corresponding sharing relationship exists.
 
-共有設定の変更は SQL のデータ操作で表現でき、共有境界は RLS でも強制されます。
-その代わり、共有テーブル自体の保護、ポリシーの構成、性能、共有解除時の挙動を検証する必要があります。
+Sharing settings can be changed through SQL data operations, while RLS enforces
+the sharing boundary. Protection of the sharing table itself, policy design,
+performance, and behavior after revocation must also be validated.
 
-## データモデルとキー
+## Data Model and Keys
 
-次のテーブル構成を基本案とします。
-テーブル名やキー構造は、前提となるテナント分離サンプルに合わせて実装時に確定します。
+The following table structure is the baseline design. Final table names and key
+structures will be aligned with the prerequisite tenant-isolation example during
+implementation.
 
 ```mermaid
 erDiagram
@@ -192,348 +220,383 @@ erDiagram
     }
 ```
 
-| テーブル | 役割 |
+| Table | Role |
 |---|---|
-| `tenants` | テナントを管理する |
-| `documents` | 所有テナントが管理するデータを格納する |
-| `document_shares` | 文書と共有先テナントの直接共有を管理する |
-| `document_attachments` | 親文書の共有範囲を継承する添付ファイルを管理する |
-| `document_comments` | 親文書を共有しても共有しないコメントを管理する |
-| `document_editable_content` | 共有先へ更新を許可する文書の内容を管理する |
+| `tenants` | Manages tenants |
+| `documents` | Stores data managed by the owning tenant |
+| `document_shares` | Manages direct sharing between a document and a destination tenant |
+| `document_attachments` | Manages attachments that inherit the parent document's sharing scope |
+| `document_comments` | Manages comments that remain unshared even when the parent document is shared |
+| `document_editable_content` | Manages document content that may be updated by the destination tenant |
 
-`document_shares` は、対象文書と共有先テナントの組み合わせを一意にします。
-共有先テナントごとに `can_read` と `can_update` を保持し、所有テナントだけが共有設定を変更できるものとします。
+`document_shares` makes each target-document and destination-tenant pair unique.
+It stores `can_read` and `can_update` for each destination tenant, and only the
+owning tenant may modify sharing settings.
 
-これらは個別のテーブルや操作へ直接対応する権限名ではなく、
-共有先テナントが文書の共有範囲に対して持つ抽象的な参照権限と更新権限です。
-各テーブルの RLS ポリシーが、これらのフラグをどの SQL 操作へ対応付けるかを決めます。
+These are not permission names mapped directly to individual tables or
+operations. They represent abstract read and update permissions that a
+destination tenant has over the document's sharing scope. Each table's RLS
+policies determine how these flags map to SQL operations.
 
-| 共有フラグ | RLS での扱い |
+| Sharing flag | RLS behavior |
 |---|---|
-| `can_read` | `documents`、`document_attachments`、`document_editable_content` の `SELECT` を許可する |
-| `can_update` | `document_editable_content` の `UPDATE` を許可する |
+| `can_read` | Permits `SELECT` on `documents`, `document_attachments`, and `document_editable_content` |
+| `can_update` | Permits `UPDATE` on `document_editable_content` |
 
-したがって、`can_update` は `documents` 全体の更新を意味しません。
-`documents`、`document_shares`、`document_attachments`、`document_comments` の更新は、
-共有先に `can_update` があっても許可しません。
+Therefore, `can_update` does not mean that all of `documents` may be updated.
+Even with `can_update`, destinations cannot update `documents`,
+`document_shares`, `document_attachments`, or `document_comments`.
 
-共有の有効状態や削除方式には、次の方法があります。
+Sharing can be activated or removed in the following ways:
 
-- 共有行の物理削除
-- `is_active` などの状態列
-- 有効期間を表す開始日時・終了日時
+- Physically delete the sharing row
+- Use a state column such as `is_active`
+- Use start and end timestamps to represent the validity period
 
-このサンプルでは、共有解除を `document_shares` の物理削除で表します。
+This example represents revocation by physically deleting the row from
+`document_shares`.
 
-## RLS ポリシーの構成
+## RLS Policy Design
 
-前提となるテナント分離の原則は維持しつつ、共有対象のテーブルでは共有関係を含む境界へ置き換えます。
-アクセスを許可する大まかな判定は次のとおりです。
+The baseline tenant-isolation principles remain in place. For tables that can be
+shared, however, the boundary includes sharing relationships. The general access
+decision is:
 
 ```text
-行の所有テナント = 現在のテナント
+The row's owning tenant = the current tenant
 OR
-現在のテナントへの有効な共有関係が存在する
+A valid sharing relationship to the current tenant exists
 ```
 
-ただし、前提サンプルの「行のテナント ID は現在のテナントと一致する」という
-`RESTRICTIVE` ポリシーをそのまま残すことはできません。
-`RESTRICTIVE` ポリシーはすべて満たす必要があり、別の `PERMISSIVE` ポリシーを追加しても共有を許可できないためです。
+The prerequisite example's `RESTRICTIVE` policy requiring the row's tenant ID
+to match the current tenant cannot remain unchanged. Every `RESTRICTIVE` policy
+must be satisfied, so adding another `PERMISSIVE` policy cannot permit sharing.
 
-共有対象のテーブルでは、既存のテナントポリシーを「所有テナントまたは有効な共有関係」に
-置き換える必要があります。`USING` と `WITH CHECK` を含む操作ごとの境界は、次のように分けて検討します。
+On shareable tables, the existing tenant policy must be replaced with "owning
+tenant or a valid sharing relationship." The operation-specific boundaries,
+including `USING` and `WITH CHECK`, are considered as follows:
 
-| 操作 | 共有先に必要な条件 |
+| Operation | Condition required for the destination |
 |---|---|
-| `SELECT` | 参照可能な共有関係が存在する |
-| `UPDATE` | 更新可能な共有関係が存在し、更新可能な専用テーブルだけを操作する |
-| `DELETE` | 所有テナントだけが許可される |
-| `INSERT` | 所有テナントだけが許可される |
+| `SELECT` | A sharing relationship that permits reads exists |
+| `UPDATE` | An update-sharing relationship exists, and only the dedicated updatable table is modified |
+| `DELETE` | Permitted only to the owning tenant |
+| `INSERT` | Permitted only to the owning tenant |
 
-この置き換えは、共有を許可した行に限りテナント境界を例外化します。
-共有されていないテーブルには、前提サンプルの厳密なテナント分離ポリシーをそのまま適用します。
+This replacement makes an exception to the tenant boundary only for rows that
+are shared. Tables that are not shared retain the strict tenant-isolation
+policies from the prerequisite example.
 
-`RESTRICTIVE` ポリシーだけでは行を許可できないため、共有境界とは別に
-操作を成立させる `PERMISSIVE` ポリシーも必要です。
+A `RESTRICTIVE` policy alone cannot permit a row, so a `PERMISSIVE` policy that
+enables the operation is also required separately from the sharing boundary.
 
-共有境界だけを DB で扱い、テナント内の認可をアプリケーションで判定する場合は、
-前提サンプルの広い `PERMISSIVE` ポリシーを維持できます。
-テナント内 RBAC も DB で強制する場合は、そのポリシーを RBAC の操作別ポリシーへ置き換えます。
-いずれの場合も、共有境界の `RESTRICTIVE` ポリシーは変更せず併用します。
+If the database handles only the sharing boundary and the application evaluates
+authorization within a tenant, the broad `PERMISSIVE` policy from the
+prerequisite example can be retained. If tenant-local RBAC is also enforced in
+the database, that policy is replaced with operation-specific RBAC policies. In
+either case, the `RESTRICTIVE` sharing-boundary policy is retained alongside
+them.
 
-実際の操作可否では、次の条件を組み合わせます。
+Actual operation authorization combines the following conditions:
 
-| 条件 | 役割 |
+| Condition | Role |
 |---|---|
-| SQL の `SELECT`・`UPDATE` などの権限 | SQL コマンド自体を制限する |
-| 所有テナントまたは共有関係 | 操作対象にできる行を制限する |
-| 共有関係の操作権限 | 共有先へ許可する操作の上限を制限する |
-| テナント内ユーザー権限 | 共有先ユーザーがその操作を実行できるかを制限する |
+| SQL privileges such as `SELECT` and `UPDATE` | Restrict the SQL command itself |
+| Owning tenant or sharing relationship | Restrict the rows that may be operated on |
+| Operation permissions in the sharing relationship | Restrict the maximum operations permitted to the destination |
+| Tenant-local user permissions | Restrict whether a destination-tenant user may perform the operation |
 
-`UPDATE` を追加する場合は、更新可能な専用テーブルで共有関係が更新前後の両方で有効であることを
-`USING` と `WITH CHECK` で検証します。
-共有先が所有テナントや共有設定を変更できる構成にしない点もテスト対象とします。
+When adding `UPDATE`, both `USING` and `WITH CHECK` verify that sharing remains
+valid before and after the update on the dedicated updatable table. Tests also
+ensure that destinations cannot change the owning tenant or sharing settings.
 
-## ポリシー関数
+## Policy Functions
 
-共有関係の判定は、各 RLS ポリシーへ直接 `EXISTS` を重複させるのではなく、
-次のような専用関数へ集約します。
+Rather than duplicating `EXISTS` checks in every RLS policy, sharing checks are
+consolidated in dedicated functions:
 
 ```text
 app.can_read_shared_document(document_tenant_id, document_id)
 app.can_update_shared_document(document_tenant_id, document_id)
 ```
 
-関数は、現在の `app.tenant_id` に対して有効な共有行が存在するかを判定します。
+Each function checks whether a valid sharing row exists for the current
+`app.tenant_id`.
 
-| 関数 | 判定する条件 |
+| Function | Condition checked |
 |---|---|
-| `can_read_shared_document` | 対象文書と共有先テナントが一致し、共有が有効で、`can_read` が `true` |
-| `can_update_shared_document` | 上記に加えて `can_update` が `true` |
+| `can_read_shared_document` | The target document and destination tenant match, the share is active, and `can_read` is `true` |
+| `can_update_shared_document` | The above conditions apply and `can_update` is `true` |
 
-ポリシー関数の責務は、共有関係の有無と共有フラグの判定に限定します。
-テーブルごとにどの操作へ関数を使うかは、RLS ポリシーで明示します。
+Policy functions are responsible only for checking the existence of a sharing
+relationship and its flags. RLS policies explicitly determine the operations and
+tables in which each function is used.
 
-| テーブル | `SELECT` | `UPDATE` |
+| Table | `SELECT` | `UPDATE` |
 |---|---|---|
-| `documents` | `can_read_shared_document` | 所有テナントのみ |
-| `document_attachments` | `can_read_shared_document` | 所有テナントのみ |
+| `documents` | `can_read_shared_document` | Owning tenant only |
+| `document_attachments` | `can_read_shared_document` | Owning tenant only |
 | `document_editable_content` | `can_read_shared_document` | `can_update_shared_document` |
-| `document_comments` | 共有しない | 所有テナントのみ |
+| `document_comments` | Not shared | Owning tenant only |
 
-この構成では、共有管理テーブルの意味が 1 箇所にまとまり、
-各テーブルの RLS からも「参照共有を使うか」「更新共有を使うか」を読み取りやすくなります。
-共有条件を変更しても、RLS ポリシーの対象範囲を変更する必要がなければ関数だけを更新できます。
+This design consolidates the semantics of the sharing-management table in one
+place and makes it clear in each table's RLS policies whether read sharing or
+update sharing is used. If the scope covered by RLS policies does not need to
+change, changes to sharing conditions can be limited to the function.
 
-### `SECURITY DEFINER` を使う場合
+### When Using `SECURITY DEFINER`
 
-`app_runtime` から `document_shares` を直接参照させたくない場合は、
-共有判定関数を `SECURITY DEFINER` で定義します。
-`SECURITY DEFINER` は便利な一方で、呼び出し元ロールではなく関数所有者の権限で実行されるため、
-次の点を実装時に検証します。
+If `app_runtime` should not directly access `document_shares`, define the
+sharing-check functions as `SECURITY DEFINER`. This is convenient, but the
+functions execute with the owner's privileges rather than the caller's.
+Therefore, validate the following during implementation:
 
-- 関数所有者には必要な権限だけを与え、アプリケーション接続ロールには使わない
-- `search_path` を固定し、オブジェクト名は可能な限りスキーマ修飾する
-- `PUBLIC` から `EXECUTE` 権限を取り除き、必要な DB ロールだけへ付与する
-- 引数へ渡せる所有テナント ID と文書 ID だけで判定し、呼び出し側の任意テーブル参照を許可しない
-- 現在のテナント ID はセッションコンテキストから取得し、外部入力だけを信頼しない
-- `can_update_shared_document` では `can_read` と `can_update` の両方を判定する
-- 共有判定関数から取得するデータは、共有関係の存在確認に必要な最小範囲へ限定する
+- Grant the function owner only required privileges, and do not use it for
+  application connections
+- Fix `search_path` and schema-qualify object names whenever possible
+- Revoke `EXECUTE` from `PUBLIC` and grant it only to required database roles
+- Check only the owning tenant ID and document ID passed as arguments; do not
+  permit the caller to reference arbitrary tables
+- Obtain the current tenant ID from session context rather than trusting
+  external input alone
+- In `can_update_shared_document`, check both `can_read` and `can_update`
+- Limit data retrieved by sharing-check functions to the minimum needed to
+  confirm a sharing relationship
 
-`SECURITY DEFINER` 関数はそれ自体が RLS を迂回するわけではありません。
-関数所有者の RLS 適用条件に従うため、共有管理テーブルの所有者と RLS、
-`FORCE ROW LEVEL SECURITY` の組み合わせを明示的に検討する必要があります。
+A `SECURITY DEFINER` function does not itself bypass RLS. It follows the RLS
+application conditions for its owner, so the combination of the sharing table's
+owner, RLS, and `FORCE ROW LEVEL SECURITY` must be considered explicitly.
 
-また、引数だけで共有先テナントを指定できる関数にすると、
-呼び出し側が別テナントの権限を確認できる可能性があります。
-このサンプルでは共有先を引数にせず、関数内部で `app.get_current_tenant_id()` から取得します。
+A function that allows the destination tenant to be specified only through an
+argument could also let the caller check another tenant's permissions. In this
+example, the destination is not an argument; the function obtains it internally
+from `app.get_current_tenant_id()`.
 
-ポリシー関数は SQL の行ごとに呼び出される可能性があるため、
-`document_shares` の `(document_tenant_id, document_id, shared_to_tenant_id)` など、
-検索条件に対応するインデックスと実際の実行計画を確認します。
+Because policy functions may be called for every SQL row, verify indexes that
+match the query conditions, such as
+`(document_tenant_id, document_id, shared_to_tenant_id)` on `document_shares`,
+and inspect the actual execution plan.
 
-## 参照共有と更新共有
+## Read Sharing and Update Sharing
 
-このサンプルでは、共有管理テーブルに `can_read` と `can_update` を持ち、
-テーブルごとの具体的な認可は RLS で判定します。
+The sharing-management table contains `can_read` and `can_update`, while RLS
+determines table-specific authorization.
 
-| 共有フラグ | RLS で許可する対象 | 共有先の操作 |
+| Sharing flag | What RLS permits | Destination operation |
 |---|---|---|
-| `can_read` | `documents`、`document_attachments`、`document_editable_content` | `SELECT` |
+| `can_read` | `documents`, `document_attachments`, and `document_editable_content` | `SELECT` |
 | `can_update` | `document_editable_content` | `UPDATE` |
 
-更新共有は参照共有を含みます。
-したがって、`can_update` を許可する共有先は、対象文書と更新可能な内容を参照でき、
-専用テーブルの値だけを変更できます。
+Update sharing includes read sharing. A destination with `can_update` can
+therefore read the target document and updatable content, and can change values
+only in the dedicated table.
 
-共有設定の例は次のとおりです。
+An example sharing configuration is:
 
-| 共有先テナント | `can_read` | `can_update` | 結果 |
+| Destination tenant | `can_read` | `can_update` | Result |
 |---|---|---|---|
-| B | `true` | `true` | 文書と関連データを参照でき、`document_editable_content` を更新できる |
-| C | `true` | `false` | 文書と関連データを参照できるが、更新できない |
-| D | `false` | `false` | 共有されていない |
+| B | `true` | `true` | Can read the document and related data, and update `document_editable_content` |
+| C | `true` | `false` | Can read the document and related data, but cannot update it |
+| D | `false` | `false` | Not shared |
 
-通常の整合条件として、`can_update = true` の場合は `can_read = true` も必要とします。
-更新権限だけを付与する組み合わせは、対象行を参照せずに更新できてしまう誤解を生むため、
-DB の `CHECK` 制約で禁止します。
-`document_editable_content` の更新ポリシーでは、`can_read` と `can_update` の両方を確認します。
+As a normal consistency condition, `can_update = true` requires
+`can_read = true`. A database `CHECK` constraint prohibits granting update
+permission alone because that combination could incorrectly suggest that a row
+can be updated without being read. The update policy for
+`document_editable_content` checks both `can_read` and `can_update`.
 
-`documents` 本体には、タイトルや所有テナントなどの管理属性を置きます。
-所有者はすべてのテーブルを管理できますが、共有先からは `documents` を更新できません。
-同じ `can_update` で、添付ファイル、コメント、共有設定まで変更できる構成にはしません。
+`documents` itself contains administrative attributes such as the title and
+owning tenant. The owner can manage every table, but destinations cannot update
+`documents`. The same `can_update` permission must not allow changes to
+attachments, comments, or sharing settings.
 
-他テナントが更新できる値を別テーブルへ分離する理由は次のとおりです。
+Values that another tenant may update are placed in a separate table for these
+reasons:
 
-- `documents` 全体へ `UPDATE` 権限を付けずに済む
-- RLS を操作とテーブル単位で定義できる
-- 所有テナント、親データ ID、共有対象 ID などを更新対象から除外できる
-- 将来列が追加されても、更新可能範囲へ自動的に含めずに済む
-- 更新可能な列を検索するより、変更可能なテーブルを確認しやすい
+- Avoid granting `UPDATE` on all of `documents`
+- Define RLS per operation and table
+- Exclude the owning tenant, parent data ID, and shared-item ID from the update
+  scope
+- Prevent newly added columns from automatically entering the updatable scope
+- Make the writable table easier to inspect than a list of writable columns
 
-更新可能なデータが増えた場合も、同じ目的や権限境界を持つ値を専用テーブルへまとめます。
-異なる権限境界が必要なら、テーブルを分けます。
-RLS やトリガーで列単位の更新可否を判定する方法もありますが、
-このサンプルではテーブル分離を優先します。
+As more updatable data is added, values with the same purpose and permission
+boundary are grouped in a dedicated table. Values requiring different permission
+boundaries are placed in separate tables. Column-level update checks can also be
+implemented with RLS or triggers, but this example prioritizes table separation.
 
-## 親データに連動する範囲共有
+## Scope Sharing Linked to Parent Data
 
-1 つの代表テーブルを共有対象の親とし、その ID を参照する子テーブルへ共有範囲を広げることもできます。
-たとえば、`document_shares` で共有した `documents` を親として、次の子テーブルを管理します。
+One representative table can be the parent sharing target, and its sharing
+scope can extend to child tables that reference its ID. For example, with
+`documents` shared through `document_shares` as the parent, manage these child
+tables:
 
-| テーブル | 共有範囲への扱い |
+| Table | Treatment in the sharing scope |
 |---|---|
-| `document_attachments` | 親の共有を継承する |
-| `document_comments` | 親の共有を継承しない |
-| `document_editable_content` | 参照共有を継承し、更新共有では内容を更新できる |
+| `document_attachments` | Inherit the parent's sharing scope |
+| `document_comments` | Do not inherit the parent's sharing scope |
+| `document_editable_content` | Inherit read sharing; update its content under update sharing |
 
-子テーブルでは、親 ID をたどり、現在のテナントに対応する有効な共有関係があるかを RLS で判定します。
-親を共有していても、その共有判定を子テーブルの RLS ポリシーへ明示的に含めなければ、共有は継承されません。
+Each child table follows the parent ID and uses RLS to determine whether a valid
+sharing relationship exists for the current tenant. Sharing the parent does not
+cause a child to be shared unless that sharing check is explicitly included in
+the child's RLS policy.
 
 ```text
-子データ
-→ 親データの ID
-→ 親データの document_shares
-→ 共有先テナント
-→ 現在のテナント
+Child data
+→ Parent data ID
+→ Parent data's document_shares
+→ Destination tenant
+→ Current tenant
 ```
 
-これにより、共有の管理は `documents` と `document_shares` に集約しつつ、
-子テーブルごとに共有範囲へ含めるかを RLS ポリシーで選択できます。
+Sharing is therefore managed through `documents` and `document_shares`, while
+each child table's RLS policy selects whether it belongs in the sharing scope.
 
-共有範囲は、各テーブルで次のいずれかを明示します。
+Each table explicitly uses one of the following sharing scopes:
 
-- 所有テナントだけを許可する
-- 親データの共有設定を参照共有へ継承する
-- 親データの共有設定と、追加の RBAC 権限を満たす場合だけ許可する
-- 親データの共有設定とは別に、直接の共有設定を必要とする
+- Permit only the owning tenant
+- Inherit the parent data's sharing settings for reads
+- Permit only when both the parent data's sharing settings and additional RBAC
+  permissions are satisfied
+- Require a direct sharing setting separate from the parent data
 
-新しい子テーブルの既定値は、所有テナントだけを許可する構成とします。
-親の共有を意図したテーブルだけが共有判定を RLS へ追加することで、
-新規テーブルの機密データが意図せず共有される事故を防ぎます。
+New child tables default to allowing only the owning tenant. Only tables
+intentionally intended to inherit the parent's sharing add that check to RLS,
+preventing accidental sharing of sensitive data in new tables.
 
-共有判定を子テーブルで使う場合も、`app_runtime` に権限を付与する前に RLS を有効化し、
-共有範囲の候補だけではなく、書き込みの `WITH CHECK` とテナント内権限も検証します。
-判定が複雑になる場合は、共有関係を確認する共通関数へまとめますが、
-その関数を各テーブルのポリシーで使用するかどうかは明示的に選択します。
+When using a sharing check in a child table, enable RLS before granting
+privileges to `app_runtime`, and validate not only the candidate sharing scope
+but also `WITH CHECK` for writes and tenant-local permissions. Complex checks can
+be consolidated into a common function that checks sharing relationships, but
+each table's policy explicitly chooses whether to use it.
 
-親子関係をたどる共有は、権限を親オブジェクトから継承するため ReBAC に近い考え方です。
-このサンプルでは `documents` の直接共有に対する単純な範囲継承だけを扱い、
-複雑な階層や多段継承は [ReBAC の検討](../rebac/README.md)と分けます。
+Sharing inherited by following parent-child relationships resembles ReBAC
+because permission is inherited from a parent object. This example handles only
+simple scope inheritance from direct sharing of `documents`; complex hierarchies
+and multi-level inheritance are separated into the
+[ReBAC example](../rebac/README.md).
 
-## テストデータと期待権限
+## Test Data and Expected Permissions
 
-4 つのテナントを用意します。
+Prepare four tenants:
 
-- A：データの所有テナント
-- B：A からデータの参照または更新を許可されたテナント
-- C：A からデータの参照だけを許可されたテナント
-- D：共有を許可されていないテナント
+- A: The data-owning tenant
+- B: A tenant allowed by A to read or update the data
+- C: A tenant allowed by A only to read the data
+- D: A tenant not granted sharing access
 
-文書 X は A が所有し、そのコメントと添付ファイルを用意します。
-このサンプルでは、文書 X、`document_attachments`、`document_editable_content` は共有範囲に含め、
-`document_comments` は所有テナントだけが参照できるものとします。
+Tenant A owns document X, which has a comment and an attachment. In this
+example, document X, `document_attachments`, and
+`document_editable_content` are included in the sharing scope, while
+`document_comments` can be read only by the owning tenant.
 
-共有設定を次のように用意します。
+Configure sharing as follows:
 
-| 共有先 | `can_read` | `can_update` |
+| Destination | `can_read` | `can_update` |
 |---|---|---|
 | B | `true` | `true` |
 | C | `true` | `false` |
 | D | `false` | `false` |
 
-この共有設定による期待結果は次のとおりです。
+The expected results are:
 
-| 操作 | A | B | C | D |
+| Operation | A | B | C | D |
 |---|---|---|---|---|
-| `documents` の `SELECT` | 可 | 可 | 可 | 不可 |
-| `documents` の `UPDATE` | 可 | 不可 | 不可 | 不可 |
-| `document_editable_content` の `UPDATE` | 可 | 可 | 不可 | 不可 |
-| `DELETE` | 可 | 不可 | 不可 | 不可 |
+| `SELECT` on `documents` | Allowed | Allowed | Allowed | Denied |
+| `UPDATE` on `documents` | Allowed | Denied | Denied | Denied |
+| `UPDATE` on `document_editable_content` | Allowed | Allowed | Denied | Denied |
+| `DELETE` | Allowed | Denied | Denied | Denied |
 
-参照共有における親データと子データの期待結果は次のとおりです。
+The expected parent and child access under read sharing is:
 
-| 対象 | A | B | C | D |
+| Target | A | B | C | D |
 |---|---|---|---|---|
-| `documents` | 可 | 可 | 可 | 不可 |
-| `document_attachments` | 可 | 可 | 可 | 不可 |
-| `document_comments` | 可 | 不可 | 不可 | 不可 |
-| `document_editable_content` | 可 | 可 | 可 | 不可 |
+| `documents` | Allowed | Allowed | Allowed | Denied |
+| `document_attachments` | Allowed | Allowed | Allowed | Denied |
+| `document_comments` | Allowed | Denied | Denied | Denied |
+| `document_editable_content` | Allowed | Allowed | Allowed | Denied |
 
-最初の実装では `can_read` を検証し、その後に B の `can_update` だけを有効にします。
-RLS は、`can_read` と対象テーブルの操作を対応付けるため、
-共有設定自体をテーブルごとに分ける必要はありません。
+The initial implementation validates `can_read`, then enables only B's
+`can_update`. RLS maps `can_read` to operations on target tables, so sharing
+settings do not need to be separated by table.
 
-### テスト項目
+### Test Cases
 
-少なくとも次の項目を確認します。
+At minimum, verify the following:
 
-- 所有テナントは自分の文書を操作できる
-- B と C は明示的に共有された文書だけを参照できる
-- D から共有されていない文書を参照できない
-- 同じ共有先でも、共有対象外の文書を参照できない
-- 共有解除後は B と C から参照できない
-- 共有先は文書の `tenant_id` を変更できない
-- 共有先は共有設定を作成、変更、削除できない
-- B と C は親文書の共有により `document_attachments` を参照できる
-- B と C は親文書が共有されていても `document_comments` を参照できない
-- B は更新共有により `document_editable_content` を更新できる
-- B は更新共有があっても `documents` や `document_attachments` を更新できない
-- C は参照共有があっても `document_editable_content` を更新できない
-- 親文書を共有しても、共有判定を持たない子テーブルは参照できない
-- 共有関係とテナント内ユーザー権限の両方がない操作は許可されない
-- 更新共有を追加した場合、C と D は更新できない
+- The owning tenant can operate on its own documents
+- B and C can read only explicitly shared documents
+- D cannot read an unshared document
+- Even the same destination cannot read a document outside the sharing scope
+- B and C lose read access after sharing is revoked
+- A destination cannot change the document's `tenant_id`
+- A destination cannot create, modify, or delete sharing settings
+- B and C can read `document_attachments` through the parent document's sharing
+- B and C cannot read `document_comments` even when the parent document is
+  shared
+- B can update `document_editable_content` through update sharing
+- B cannot update `documents` or `document_attachments` even with update sharing
+- C cannot update `document_editable_content` with read sharing alone
+- A child table without a sharing check cannot be read even if its parent
+  document is shared
+- An operation is denied if either the sharing relationship or tenant-local
+  user permission is absent
+- If update sharing is added, C and D still cannot update
 
-## 動作確認結果
+## Verification Results
 
-[`05_tests.sql`](./sql/05_tests.sql) を実行した結果です。
-PostgreSQL 19.0 で、すべて想定どおりです。
+These are the results of running [`05_tests.sql`](./sql/05_tests.sql).
+All results are as expected on PostgreSQL 19.0.
 
-| # | 操作 | 結果 |
+| # | Operation | Result |
 |---|---|---|
-| 1 | A が自分の文書と共有設定を作成・更新・削除 | すべて成功 |
-| 2 | B と C が明示的に共有された文書 X を参照 | 両方とも参照可能 |
-| 3 | D が文書 X を参照 | 0 件 |
-| 4 | B が共有対象外の文書 Y を参照 | 0 件 |
-| 5 | A が B と C への共有を解除 | B と C から文書 X は 0 件 |
-| 6 | B が共有された文書の `tenant_id` を変更 | 対象 0 件で変更不可 |
-| 7 | B が A 所有の共有設定を作成・変更・削除 | 作成は RLS の `WITH CHECK` 違反、変更・削除は対象 0 件 |
-| 8 | B と C が共有文書の添付ファイルを参照 | 両方とも参照可能 |
-| 9 | B と C が共有文書のコメントを参照 | 所有テナントだけの境界により 0 件 |
-| 10 | B が更新共有された `document_editable_content` を更新 | 1 件更新 |
-| 11 | B が `documents` と `document_attachments` を更新 | いずれも対象 0 件 |
-| 12 | C が参照共有だけで `document_editable_content` を更新 | 対象 0 件 |
-| 13 | 親文書が共有されても、共有ポリシーのない `document_comments` を参照 | 0 件 |
-| 14 | 共有関係がない D とテナント ID 未設定のコンテキストで参照 | DB 共有境界により 0 件 |
-| 15 | B へ更新共有を追加して C と D が更新を実行 | C と D は対象 0 件 |
+| 1 | A creates, updates, and deletes its own documents and sharing settings | All succeeded |
+| 2 | B and C read explicitly shared document X | Both can read it |
+| 3 | D reads document X | 0 rows |
+| 4 | B reads document Y, which is outside the sharing scope | 0 rows |
+| 5 | A revokes sharing to B and C | B and C receive 0 rows for document X |
+| 6 | B changes `tenant_id` on a shared document | 0 rows affected; update denied |
+| 7 | B creates, modifies, or deletes a sharing setting owned by A | Creation violates RLS `WITH CHECK`; modification and deletion affect 0 rows |
+| 8 | B and C read attachments of a shared document | Both can read them |
+| 9 | B and C read comments on a shared document | 0 rows due to the owner-only boundary |
+| 10 | B updates shared `document_editable_content` under update sharing | 1 row updated |
+| 11 | B updates `documents` and `document_attachments` | Both affect 0 rows |
+| 12 | C updates `document_editable_content` with read sharing only | 0 rows affected |
+| 13 | A shared parent document is accessed through `document_comments`, which has no sharing policy | 0 rows |
+| 14 | D, which has no sharing relationship, and a context without a tenant ID attempt to read | 0 rows due to the database sharing boundary |
+| 15 | Update sharing is added for B, then C and D attempt updates | C and D affect 0 rows |
 
-14 番では共有境界の DB 側の結果を検証しています。
-テナント内のユーザー権限はこのサンプルでは DB RLS に含めず、アプリケーションまたは別の
-[テナント内 RBAC](../tenant-rbac/README.md) で判定します。
+Test 14 validates the database-side sharing-boundary result. Tenant-local user
+permissions are not included in this example's database RLS; they are evaluated
+by the application or separate [tenant-local RBAC](../tenant-rbac/README.md).
 
-実行方法：
+Run the tests with:
 
 ```sh
 ./run-tests.sh
 ```
 
-接続先のホストやユーザーは、`PGHOST` と `PGUSER` で変更できます。
-スクリプトは既存の `demo_authz_shared` を削除してから再作成します。
+Set `PGHOST` and `PGUSER` to change the host and user. The script drops and
+recreates the existing `demo_authz_shared` database.
 
-各 SQL ファイルの役割は次のとおりです。
+Each SQL file has the following role:
 
-| ファイル | 役割 |
+| File | Role |
 |---|---|
-| `01_role.sql` | テナント分離と共有する `app_owner` と `app_runtime` を作成する |
-| `02_tenant-isolation-schema.sql` | テナント分離の基本スキーマを作成する |
-| `03_tenant-shared-schema.sql` | 共有固有のテーブル、関数、RLS ポリシーを追加する |
-| `04_seed.sql` | 4 テナントと共有対象・対象外のテストデータを作成する |
-| `05_tests.sql` | 15 項目を検証する |
+| `01_role.sql` | Creates the shared `app_owner` and `app_runtime` roles for tenant isolation and sharing |
+| `02_tenant-isolation-schema.sql` | Creates the base tenant-isolation schema |
+| `03_tenant-shared-schema.sql` | Adds sharing-specific tables, functions, and RLS policies |
+| `04_seed.sql` | Creates four tenants and shared and unshared test data |
+| `05_tests.sql` | Validates 15 cases |
 
-`01_role.sql` と `02_tenant-isolation-schema.sql` は
-[テナント分離のサンプル](../tenant-isolation/sql/)へのシンボリックリンクです。
+`01_role.sql` and `02_tenant-isolation-schema.sql` are symbolic links to the
+[tenant isolation example](../tenant-isolation/sql/).
 
-## 未決事項
+## Open Questions
 
-- 共有先ユーザーのテナント内権限を RLS で強制するか
-- 共有テーブルへのアクセスがポリシーの再帰や性能問題を起こさないか
+- Whether tenant-local permissions for destination users should be enforced
+  with RLS
+- Whether access to the sharing table causes policy recursion or performance
+  issues
