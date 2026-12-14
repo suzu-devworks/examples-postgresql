@@ -1,0 +1,27 @@
+{
+  "version": "0.2",
+  "ignorePaths": [],
+  "dictionaryDefinitions": [],
+  "dictionaries": [],
+  "words": [
+    "amop",
+    "amproc",
+    "attrdef",
+    "conninfo",
+    "Ctype",
+    "GSSAPI",
+    "libc",
+    "myvar",
+    "pgdg",
+    "relforcerowsecurity",
+    "relhasoi",
+    "relhasoids",
+    "relrowsecurity",
+    "VARCHAR",
+    "xact"
+  ],
+  "ignoreWords": [],
+  "import": [
+    "../cspell.json"
+  ]
+}

@@ -4,13 +4,17 @@ on:
   pull_request:
     paths:
       - examples/**
+      - "!examples/**/*.md"
       - scripts/run-ci-checks.sh
+      - .github/workflows/sql-ci.yml
   push:
     branches:
       - main
     paths:
       - examples/**
+      - "!examples/**/*.md"
       - scripts/run-ci-checks.sh
+      - .github/workflows/sql-ci.yml
   workflow_dispatch:
 
 permissions: {}

@@ -22,8 +22,10 @@
     "PGUSER",
     "plpgsql",
     "psql",
+    "RDBMS",
     "SETOF",
-    "timestamptz"
+    "timestamptz",
+    "uuidv"
   ],
   "ignoreWords": [],
   "import": []
