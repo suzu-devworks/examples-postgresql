@@ -8,7 +8,7 @@ metadata:
     github-ref: refs/heads/main
     github-repo: https://github.com/suzu-devworks/examples-github-copilot
     github-repo-id: "1246389641"
-    github-tree-sha: 8cf87ae5c03ba3b99923343232c9e692a196bc48
+    github-tree-sha: 1fd0c1238c3975d60902033db7e8bafbcf0a93dc
 name: sql-coding-rules
 ---
 # SQL Coding Rules
@@ -22,6 +22,11 @@ name: sql-coding-rules
 4. Use vendor-specific syntax only when the project or user explicitly identifies that database vendor.
 
 Keep changes focused on the requested SQL. Do not reformat unrelated statements only for stylistic consistency.
+
+## Naming
+
+- Use plural names for tables.
+- Name functions and procedures with a verb followed by the object of the action, as in other programming languages.
 
 ## Formatting
 

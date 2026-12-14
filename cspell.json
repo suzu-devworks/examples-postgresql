@@ -6,7 +6,8 @@
     ".editorconfig",
     ".git*",
     "*.lock",
-    "*.sql"
+    "*.sql",
+    "*.sh"
   ],
   "dictionaryDefinitions": [],
   "dictionaries": [],
@@ -16,8 +17,11 @@
     "ERRCODE",
     "NOBYPASSRLS",
     "NOLOGIN",
+    "PGHOST",
     "pgsql",
+    "PGUSER",
     "plpgsql",
+    "psql",
     "SETOF",
     "timestamptz"
   ],
