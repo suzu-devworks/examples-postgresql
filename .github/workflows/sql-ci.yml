@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - examples/**
+      - "!examples/**/*.md"
       - scripts/run-ci-checks.sh
   push:
     branches:
       - main
     paths:
       - examples/**
+      - "!examples/**/*.md"
       - scripts/run-ci-checks.sh
   workflow_dispatch:
 
