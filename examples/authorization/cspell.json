@@ -1,0 +1,20 @@
+{
+  "version": "0.2",
+  "useGitignore": true,
+  "ignorePaths": [],
+  "dictionaryDefinitions": [],
+  "dictionaries": [],
+  "words": [
+    "ABAC",
+    "Fong",
+    "INCITS",
+    "Permify",
+    "rebac",
+    "supabase",
+    "XACML"
+  ],
+  "ignoreWords": [],
+  "import": [
+    "../../cspell.json"
+  ]
+}

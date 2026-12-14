@@ -1,0 +1,30 @@
+{
+  "version": "0.2",
+  "useGitignore": true,
+  "ignorePaths": [
+    "**/.*/**",
+    ".editorconfig",
+    ".git*",
+    "*.lock",
+    "*.sql",
+    "*.sh"
+  ],
+  "dictionaryDefinitions": [],
+  "dictionaries": [],
+  "words": [
+    "BYPASSRLS",
+    "createdb",
+    "ERRCODE",
+    "NOBYPASSRLS",
+    "NOLOGIN",
+    "PGHOST",
+    "pgsql",
+    "PGUSER",
+    "plpgsql",
+    "psql",
+    "SETOF",
+    "timestamptz"
+  ],
+  "ignoreWords": [],
+  "import": []
+}
