@@ -276,7 +276,7 @@ Members are not physically deleted; their `status` is changed to `left` to prese
 > **Performance Differences Between Policy Expressions**
 >
 > With `space_id IN (SELECT app.find_permitted_space_ids ('read'))`,
-> PostgreSQL matches rows using a hashed subplan and is more likely to use a sequential scan (SeqScan).
+> PostgreSQL matches rows using a hashed sub-plan and is more likely to use a sequential scan (SeqScan).
 > With `space_id = ANY (ARRAY(SELECT app.find_permitted_space_ids ('read')))`,
 > the function is evaluated once as an InitPlan, allowing PostgreSQL to use the `space_id` index.
 >
