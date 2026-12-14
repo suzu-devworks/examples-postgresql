@@ -1,13 +1,7 @@
 {
   "version": "0.2",
   "useGitignore": true,
-  "ignorePaths": [
-    "**/.*/**",
-    ".editorconfig",
-    ".git*",
-    "*.lock",
-    "*.sql"
-  ],
+  "ignorePaths": [],
   "dictionaryDefinitions": [],
   "dictionaries": [],
   "words": [
