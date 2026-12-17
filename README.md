@@ -12,10 +12,7 @@ The content reflects my personal perspective and may contain inaccuracies.
 ## What topics are covered?
 
 - [Authorization patterns with Row-Level Security (RLS)](./examples/authorization/README.md)
-- Tenant isolation
-- Role-based access control (RBAC)
-- Cross-tenant sharing
-- Relationship-based access control (ReBAC)
+- [Transaction isolation levels](./examples/transactions/README.md)
 - SQL examples and executable tests
 
 ## What should I prepare before development?
