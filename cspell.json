@@ -18,6 +18,7 @@
     "NOBYPASSRLS",
     "NOLOGIN",
     "PGHOST",
+    "PGPORT",
     "pgsql",
     "PGUSER",
     "plpgsql",
