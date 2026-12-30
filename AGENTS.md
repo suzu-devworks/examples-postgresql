@@ -16,6 +16,10 @@
 ## Design Principles
 
 - Use English for all source code, comments, and documentation.
+- During design work on `feature/*` branches, newly created documentation files may use Japanese
+  for discussion and decision records. This exception does not apply to existing files.
+- Japanese-language documentation is not permitted on the `main` or `develop` branches;
+  Any newly created content in Japanese must be translated into English before being merged.
 - Preserve existing conventions.
 - Prefer simple implementations.
 - Prefer current language features when they improve readability or maintainability.
