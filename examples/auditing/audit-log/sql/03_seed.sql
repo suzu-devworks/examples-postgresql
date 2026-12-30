@@ -1,5 +1,5 @@
 -- Run as a database administrator in demo_audit_log.
-SET ROLE audit_owner;
+SET ROLE app_owner;
 
 INSERT INTO app.customer_profiles(id, display_name, email)
 VALUES (

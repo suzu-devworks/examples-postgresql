@@ -1,11 +1,13 @@
 -- Run as a database administrator in demo_audit_log.
-CREATE SCHEMA app AUTHORIZATION audit_owner;
+CREATE SCHEMA app AUTHORIZATION app_owner;
 REVOKE ALL ON SCHEMA app FROM PUBLIC;
+GRANT USAGE ON SCHEMA app TO audit_owner;
 
 CREATE SCHEMA audit AUTHORIZATION audit_owner;
 REVOKE ALL ON SCHEMA audit FROM PUBLIC;
+GRANT USAGE ON SCHEMA audit TO app_owner;
 
-SET ROLE audit_owner;
+SET ROLE app_owner;
 
 CREATE TABLE app.customer_profiles(
   id UUID PRIMARY KEY,
@@ -13,8 +15,13 @@ CREATE TABLE app.customer_profiles(
   email TEXT NOT NULL
 );
 
-CREATE TABLE audit.customer_profile_events(
-  event_id BIGINT GENERATED ALWAYS AS IDENTITY,
+GRANT SELECT ON app.customer_profiles TO audit_owner;
+
+RESET ROLE;
+SET ROLE audit_owner;
+
+CREATE TABLE audit.customer_profile_logs(
+  log_id BIGINT GENERATED ALWAYS AS IDENTITY,
   occurred_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   schema_name NAME NOT NULL,
   table_name NAME NOT NULL,
@@ -25,12 +32,12 @@ CREATE TABLE audit.customer_profile_events(
   transaction_id XID8 NOT NULL,
   actor_id TEXT,
   database_role NAME NOT NULL,
-  PRIMARY KEY (event_id, occurred_at)
+  PRIMARY KEY (log_id, occurred_at)
 )
 PARTITION BY RANGE (occurred_at);
 
-CREATE TABLE audit.customer_profile_events_2000_q1
-PARTITION OF audit.customer_profile_events
+CREATE TABLE audit.customer_profile_logs_2000_q1
+PARTITION OF audit.customer_profile_logs
 FOR VALUES FROM ('2000-01-01') TO ('2000-04-01');
 
 DO $$
@@ -38,9 +45,9 @@ DECLARE
   partition_start TIMESTAMPTZ := DATE_TRUNC('quarter', CURRENT_TIMESTAMP);
 BEGIN
   EXECUTE FORMAT(
-    'CREATE TABLE audit.%I PARTITION OF audit.customer_profile_events '
+    'CREATE TABLE audit.%I PARTITION OF audit.customer_profile_logs '
     'FOR VALUES FROM (%L) TO (%L)',
-    'customer_profile_events_'
+    'customer_profile_logs_'
       || TO_CHAR(partition_start, 'YYYY"_q"Q'),
     partition_start,
     partition_start + INTERVAL '3 months'
@@ -89,11 +96,15 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION audit.record_row_change() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION audit.record_row_change() TO app_owner;
+
+RESET ROLE;
+SET ROLE app_owner;
 
 CREATE TRIGGER customer_profiles_audit
 AFTER INSERT OR UPDATE OR DELETE ON app.customer_profiles
 FOR EACH ROW
-EXECUTE FUNCTION audit.record_row_change('audit.customer_profile_events', 'id');
+EXECUTE FUNCTION audit.record_row_change('audit.customer_profile_logs', 'id');
 
 CREATE TABLE app.projects(
   id UUID PRIMARY KEY,
@@ -109,8 +120,13 @@ CREATE TABLE app.project_members(
   PRIMARY KEY (project_id, id)
 );
 
-CREATE TABLE audit.project_events(
-  event_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+GRANT SELECT ON app.projects, app.project_members TO audit_owner;
+
+RESET ROLE;
+SET ROLE audit_owner;
+
+CREATE TABLE audit.project_logs(
+  log_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   occurred_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   project_id UUID NOT NULL,
   changed_table NAME NOT NULL,
@@ -178,7 +194,7 @@ BEGIN
     after_row := TO_JSONB(NEW);
   END IF;
 
-  INSERT INTO audit.project_events(
+  INSERT INTO audit.project_logs(
     project_id,
     changed_table,
     operation,
@@ -206,6 +222,10 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION audit.record_project_snapshot() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION audit.record_project_snapshot() TO app_owner;
+
+RESET ROLE;
+SET ROLE app_owner;
 
 CREATE TRIGGER projects_snapshot_audit
 AFTER INSERT OR UPDATE OR DELETE ON app.projects
@@ -230,6 +250,11 @@ CREATE TABLE app.shipment_items(
   PRIMARY KEY (shipment_id, item_code)
 );
 
+GRANT SELECT ON app.shipments, app.shipment_items TO audit_owner;
+
+RESET ROLE;
+SET ROLE audit_owner;
+
 CREATE TABLE audit.shipment_change_queue(
   transaction_id XID8 NOT NULL,
   shipment_id UUID NOT NULL,
@@ -238,8 +263,8 @@ CREATE TABLE audit.shipment_change_queue(
   PRIMARY KEY (transaction_id, shipment_id)
 );
 
-CREATE TABLE audit.shipment_events(
-  event_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+CREATE TABLE audit.shipment_logs(
+  log_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   occurred_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   shipment_id UUID NOT NULL,
   before_snapshot JSONB,
@@ -345,7 +370,7 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  INSERT INTO audit.shipment_events(
+  INSERT INTO audit.shipment_logs(
     shipment_id,
     before_snapshot,
     after_snapshot,
@@ -367,6 +392,11 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION audit.finalize_shipment_change() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION audit.queue_shipment_change() TO app_owner;
+GRANT EXECUTE ON FUNCTION audit.finalize_shipment_change() TO app_owner;
+
+RESET ROLE;
+SET ROLE app_owner;
 
 CREATE TRIGGER shipments_queue_audit
 BEFORE INSERT OR UPDATE OR DELETE ON app.shipments
@@ -390,10 +420,18 @@ DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION audit.finalize_shipment_change();
 
-GRANT USAGE ON SCHEMA app TO audit_runtime;
+GRANT USAGE ON SCHEMA app TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE
 ON app.customer_profiles, app.projects, app.project_members,
   app.shipments, app.shipment_items
+TO app_runtime;
+
+RESET ROLE;
+SET ROLE audit_owner;
+
+GRANT USAGE ON SCHEMA audit TO audit_runtime;
+GRANT SELECT
+ON audit.customer_profile_logs, audit.project_logs, audit.shipment_logs
 TO audit_runtime;
 
 RESET ROLE;
