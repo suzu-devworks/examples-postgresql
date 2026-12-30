@@ -8,6 +8,14 @@ VALUES (
   'customer@example.com'
 );
 
+INSERT INTO app.customer_contacts(contact_code, customer_id, channel, address)
+VALUES (
+  'primary-email',
+  '10000000-0000-0000-0000-000000000001',
+  'email',
+  'primary@example.com'
+);
+
 INSERT INTO app.projects(id, name, status)
 VALUES (
   '20000000-0000-0000-0000-000000000001',

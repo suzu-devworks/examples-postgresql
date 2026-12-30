@@ -6,8 +6,7 @@ TRUNCATE audit.project_logs;
 TRUNCATE audit.shipment_logs;
 TRUNCATE audit.shipment_change_queue;
 
--- Tests 1-4 and 8: Generic row images, transaction grouping, and physical
--- DELETE followed by INSERT.
+-- Tests 1-4: Generic row images and physical DELETE followed by INSERT.
 BEGIN;
 SET LOCAL SESSION AUTHORIZATION app_runtime;
 SET LOCAL app.user_id = 'user-row-events';
@@ -32,18 +31,17 @@ COMMIT;
 
 DO $$
 BEGIN
-  -- Tests 4 and 8: Verify transaction grouping and the physical event order.
+  -- Test 4: Verify the physical event order.
   IF (
     SELECT COUNT(*) = 4
       AND ARRAY_AGG(operation ORDER BY log_id)
         = ARRAY['INSERT', 'UPDATE', 'DELETE', 'INSERT']::TEXT[]
-      AND COUNT(DISTINCT transaction_id) = 1
-      AND BOOL_AND(actor_id = 'user-row-events')
       AND BOOL_AND(database_role = 'app_runtime')
     FROM audit.customer_profile_logs
     WHERE row_id = '10000000-0000-0000-0000-000000000002'
+      AND table_name = 'customer_profiles'
   ) IS NOT TRUE THEN
-    RAISE EXCEPTION '1-3,8: Row events were not recorded as expected';
+    RAISE EXCEPTION '1-4: Row events were not recorded as expected';
   END IF;
 
   -- Test 1: INSERT records the row identifier and the after image.
@@ -52,11 +50,13 @@ BEGIN
       AND after_image ->> 'display_name' = 'Temporary Customer'
     FROM audit.customer_profile_logs
     WHERE row_id = '10000000-0000-0000-0000-000000000002'
+      AND table_name = 'customer_profiles'
       AND operation = 'INSERT'
       AND log_id = (
         SELECT MIN(log_id)
         FROM audit.customer_profile_logs
         WHERE row_id = '10000000-0000-0000-0000-000000000002'
+          AND table_name = 'customer_profiles'
       )
   ) IS NOT TRUE THEN
     RAISE EXCEPTION '1: INSERT image is incorrect';
@@ -68,6 +68,7 @@ BEGIN
       AND after_image ->> 'display_name' = 'Updated Customer'
     FROM audit.customer_profile_logs
     WHERE row_id = '10000000-0000-0000-0000-000000000002'
+      AND table_name = 'customer_profiles'
       AND operation = 'UPDATE'
   ) IS NOT TRUE THEN
     RAISE EXCEPTION '2: UPDATE images are incorrect';
@@ -79,6 +80,7 @@ BEGIN
       AND after_image IS NULL
     FROM audit.customer_profile_logs
     WHERE row_id = '10000000-0000-0000-0000-000000000002'
+      AND table_name = 'customer_profiles'
       AND operation = 'DELETE'
   ) IS NOT TRUE THEN
     RAISE EXCEPTION '3: DELETE image is incorrect';
@@ -86,7 +88,123 @@ BEGIN
 END;
 $$;
 
--- Test 5: The source change and audit event roll back together.
+-- Test 5: A second table shares the generic log and can use a different key
+-- type. The same row_id in different tables must stay distinguishable.
+BEGIN;
+SET LOCAL SESSION AUTHORIZATION app_runtime;
+SET LOCAL app.user_id = 'user-customer-domain';
+UPDATE app.customer_profiles
+SET display_name = 'Customer With Contact'
+WHERE id = '10000000-0000-0000-0000-000000000002';
+INSERT INTO app.customer_contacts(contact_code, customer_id, channel, address)
+VALUES (
+  '10000000-0000-0000-0000-000000000002',
+  '10000000-0000-0000-0000-000000000002',
+  'email',
+  'first@example.com'
+);
+UPDATE app.customer_contacts
+SET address = 'updated@example.com'
+WHERE contact_code = '10000000-0000-0000-0000-000000000002';
+DELETE FROM app.customer_contacts
+WHERE contact_code = '10000000-0000-0000-0000-000000000002';
+COMMIT;
+
+DO $$
+BEGIN
+  IF (
+    SELECT COUNT(*) = 4
+      AND COUNT(DISTINCT transaction_id) = 1
+      AND COUNT(DISTINCT table_name) = 2
+      AND BOOL_AND(schema_name = 'app')
+      AND BOOL_AND(actor_id = 'user-customer-domain')
+    FROM audit.customer_profile_logs
+    WHERE row_id = '10000000-0000-0000-0000-000000000002'
+      AND actor_id = 'user-customer-domain'
+  ) IS NOT TRUE THEN
+    RAISE EXCEPTION '5: Tables did not share the log and transaction';
+  END IF;
+
+  IF (
+    SELECT COUNT(*) = 3
+      AND ARRAY_AGG(operation ORDER BY log_id)
+        = ARRAY['INSERT', 'UPDATE', 'DELETE']::TEXT[]
+      AND BOOL_AND(before_image ->> 'contact_code'
+        = '10000000-0000-0000-0000-000000000002'
+        OR before_image IS NULL)
+      AND BOOL_AND(after_image ->> 'contact_code'
+        = '10000000-0000-0000-0000-000000000002'
+        OR after_image IS NULL)
+    FROM audit.customer_profile_logs
+    WHERE table_name = 'customer_contacts'
+      AND row_id = '10000000-0000-0000-0000-000000000002'
+  ) IS NOT TRUE THEN
+    RAISE EXCEPTION '5: Contact key or physical events were not recorded';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM audit.customer_profile_logs
+    WHERE table_name = 'customer_contacts'
+      AND operation = 'INSERT'
+      AND before_image IS NULL
+      AND after_image ->> 'address' = 'first@example.com'
+  ) OR NOT EXISTS (
+    SELECT 1
+    FROM audit.customer_profile_logs
+    WHERE table_name = 'customer_contacts'
+      AND operation = 'DELETE'
+      AND before_image ->> 'address' = 'updated@example.com'
+      AND after_image IS NULL
+  ) THEN
+    RAISE EXCEPTION '5: Contact INSERT or DELETE images were not recorded';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM audit.customer_profile_logs
+    WHERE table_name = 'customer_contacts'
+      AND operation = 'UPDATE'
+      AND before_image ->> 'address' = 'first@example.com'
+      AND after_image ->> 'address' = 'updated@example.com'
+      AND after_image ->> 'customer_id'
+        = '10000000-0000-0000-0000-000000000002'
+  ) THEN
+    RAISE EXCEPTION '5: Contact images were not recorded';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM audit.customer_profile_logs
+    WHERE table_name = 'customer_profiles'
+      AND row_id = '10000000-0000-0000-0000-000000000002'
+      AND actor_id = 'user-customer-domain'
+      AND after_image ->> 'display_name' = 'Customer With Contact'
+      AND after_image ->> 'contact_code' IS NULL
+  ) THEN
+    RAISE EXCEPTION '5: Profile event could not be distinguished from the contact';
+  END IF;
+END;
+$$;
+
+-- Test 6: Multiple events from the same transaction share one xid8.
+DO $$
+BEGIN
+  IF (
+    SELECT COUNT(*) = 4
+      AND COUNT(DISTINCT transaction_id) = 1
+      AND BOOL_AND(actor_id = 'user-row-events')
+    FROM audit.customer_profile_logs
+    WHERE table_name = 'customer_profiles'
+      AND row_id = '10000000-0000-0000-0000-000000000002'
+      AND actor_id = 'user-row-events'
+  ) IS NOT TRUE THEN
+    RAISE EXCEPTION '6: Events were not grouped by their transaction ID';
+  END IF;
+END;
+$$;
+
+-- Test 7: The source change and audit event roll back together.
 BEGIN;
 SET LOCAL SESSION AUTHORIZATION app_runtime;
 INSERT INTO app.customer_profiles(id, display_name, email)
@@ -99,13 +217,13 @@ ROLLBACK;
 
 DO $$
 BEGIN
-  -- Test 5: Neither the source row nor its audit log survives the rollback.
+  -- Test 7: Neither the source row nor its audit log survives the rollback.
   IF EXISTS (
     SELECT 1
     FROM audit.customer_profile_logs
     WHERE row_id = '10000000-0000-0000-0000-000000000099'
   ) THEN
-    RAISE EXCEPTION '5: Audit event was not rolled back';
+    RAISE EXCEPTION '7: Audit event was not rolled back';
   END IF;
 
   IF EXISTS (
@@ -113,28 +231,28 @@ BEGIN
     FROM app.customer_profiles
     WHERE id = '10000000-0000-0000-0000-000000000099'
   ) THEN
-    RAISE EXCEPTION '5: Source row was not rolled back';
+    RAISE EXCEPTION '7: Source row was not rolled back';
   END IF;
 END;
 $$;
 
--- Test 6: Transaction-local actor context does not leak after COMMIT.
+-- Test 8: Transaction-local actor context does not leak after COMMIT.
 DO $$
 BEGIN
   IF NULLIF(CURRENT_SETTING('app.user_id', TRUE), '') IS NOT NULL THEN
-    RAISE EXCEPTION '6: Actor context leaked from the committed transaction';
+    RAISE EXCEPTION '8: Actor context leaked from the committed transaction';
   END IF;
 END;
 $$;
 
--- Test 7: The application runtime cannot access audit tables, while the audit
+-- Test 9: The application runtime cannot access audit tables, while the audit
 -- runtime can read but not modify them.
 DO $$
 DECLARE
   audit_table REGCLASS;
   table_privilege TEXT;
 BEGIN
-  -- Test 7: Verify each audit table's privileges for both runtime roles.
+  -- Test 9: Verify each audit table's privileges for both runtime roles.
   FOREACH audit_table IN ARRAY ARRAY[
     'audit.customer_profile_logs'::REGCLASS,
     'audit.project_logs'::REGCLASS,
@@ -144,19 +262,19 @@ BEGIN
       'SELECT', 'INSERT', 'UPDATE', 'DELETE'
     ] LOOP
       IF HAS_TABLE_PRIVILEGE('app_runtime', audit_table, table_privilege) THEN
-        RAISE EXCEPTION '7: app_runtime has % on %',
+        RAISE EXCEPTION '9: app_runtime has % on %',
           table_privilege,
           audit_table;
       END IF;
     END LOOP;
 
     IF NOT HAS_TABLE_PRIVILEGE('audit_runtime', audit_table, 'SELECT') THEN
-      RAISE EXCEPTION '7: audit_runtime cannot read %', audit_table;
+      RAISE EXCEPTION '9: audit_runtime cannot read %', audit_table;
     END IF;
 
     FOREACH table_privilege IN ARRAY ARRAY['INSERT', 'UPDATE', 'DELETE'] LOOP
       IF HAS_TABLE_PRIVILEGE('audit_runtime', audit_table, table_privilege) THEN
-        RAISE EXCEPTION '7: audit_runtime has % on %',
+        RAISE EXCEPTION '9: audit_runtime has % on %',
           table_privilege,
           audit_table;
       END IF;
@@ -165,7 +283,7 @@ BEGIN
 END;
 $$;
 
--- Test 9: The parent-scoped design records every physical event with its
+-- Test 10: The parent-scoped design records every physical event with its
 -- parent snapshot.
 BEGIN;
 SET LOCAL SESSION AUTHORIZATION app_runtime;
@@ -193,7 +311,7 @@ COMMIT;
 
 DO $$
 BEGIN
-  -- Test 9: Every physical row change shares the same parent snapshot.
+  -- Test 10: Every physical row change shares the same parent snapshot.
   IF (
     SELECT COUNT(*) = 3
       AND COUNT(DISTINCT project_id) = 1
@@ -202,12 +320,12 @@ BEGIN
       AND BOOL_AND(actor_id = 'user-project')
     FROM audit.project_logs
   ) IS NOT TRUE THEN
-    RAISE EXCEPTION 'Parent snapshots were not recorded as expected';
+    RAISE EXCEPTION '10: Parent snapshots were not recorded as expected';
   END IF;
 END;
 $$;
 
--- Tests 10-11: Deferred triggers retain the first snapshot and one final
+-- Tests 11-12: Deferred triggers retain the first snapshot and one final
 -- aggregate with DEFERRABLE INITIALLY DEFERRED, combining multiple parent and
 -- child changes into one event at transaction completion.
 BEGIN;
@@ -226,7 +344,7 @@ COMMIT;
 
 DO $$
 BEGIN
-  -- Tests 10-11: Verify one aggregate and its final committed snapshot.
+  -- Tests 11-12: Verify one aggregate and its final committed snapshot.
   IF (SELECT COUNT(*) FROM audit.shipment_logs) <> 1
     OR NOT EXISTS (
       SELECT 1
@@ -238,12 +356,12 @@ BEGIN
         AND NOT ((after_snapshot -> 'items') @> '[{"item_code":"ITEM-A"}]'::JSONB)
         AND actor_id = 'user-shipment'
     ) THEN
-    RAISE EXCEPTION '10-11: Deferred shipment aggregate is incorrect';
+    RAISE EXCEPTION '11-12: Deferred shipment aggregate is incorrect';
   END IF;
 END;
 $$;
 
--- Test 12: Making constraints immediate creates one event per explicit flush,
+-- Test 13: Making constraints immediate creates one event per explicit flush,
 -- without duplicate events for the other queued row triggers. Each
 -- SET CONSTRAINTS ALL IMMEDIATE flush finalizes the pending changes and starts
 -- a new event; this is an explicit boundary, not a duplicate or missing event.
@@ -266,18 +384,18 @@ COMMIT;
 
 DO $$
 BEGIN
-  -- Test 12: Immediate constraints create one event per explicit flush.
+  -- Test 13: Immediate constraints create one event per explicit flush.
   IF (SELECT COUNT(*) FROM audit.shipment_logs) <> 2 THEN
-    RAISE EXCEPTION '12: Immediate constraints produced duplicate or missing events';
+    RAISE EXCEPTION '13: Immediate constraints produced duplicate or missing events';
   END IF;
 
   IF EXISTS (SELECT 1 FROM audit.shipment_change_queue) THEN
-    RAISE EXCEPTION '12: Immediate constraints left queued changes';
+    RAISE EXCEPTION '13: Immediate constraints left queued changes';
   END IF;
 END;
 $$;
 
--- Test 13: A newly attached quarter receives subsequent rows without changing
+-- Test 14: A newly attached quarter receives subsequent rows without changing
 -- the parent-table insert statement.
 SET ROLE audit_owner;
 
@@ -335,20 +453,20 @@ BEGIN
       'audit_owner'
     );
 
-  -- Test 13: The current and next quarters route to different partitions.
+  -- Test 14: The current and next quarters route to different partitions.
   IF (
     SELECT COUNT(DISTINCT tableoid) = 2
     FROM audit.customer_profile_logs
     WHERE row_id IN ('partition-current', 'partition-next')
   ) IS NOT TRUE THEN
-    RAISE EXCEPTION '13: Parent-table insert did not route rows by quarter';
+    RAISE EXCEPTION '14: Parent-table insert did not route rows by quarter';
   END IF;
 
   IF (SELECT tableoid::REGCLASS
       FROM audit.customer_profile_logs
       WHERE row_id = 'partition-next'
     ) <> FORMAT('audit.%I', next_partition_name)::REGCLASS THEN
-    RAISE EXCEPTION '13: New partition did not receive the next-quarter row';
+    RAISE EXCEPTION '14: New partition did not receive the next-quarter row';
   END IF;
 
   DELETE FROM audit.customer_profile_logs
@@ -364,7 +482,7 @@ $$;
 
 RESET ROLE;
 
--- Test 14: Historical data can be removed by detaching a partition, not row
+-- Test 15: Historical data can be removed by detaching a partition, not row
 -- deletion.
 SET ROLE audit_owner;
 
@@ -398,13 +516,13 @@ ALTER TABLE audit.customer_profile_logs
 
 DO $$
 BEGIN
-  -- Test 14: Detaching the historical partition removes its row from the parent.
+  -- Test 15: Detaching the historical partition removes its row from the parent.
   IF EXISTS (
     SELECT 1
     FROM audit.customer_profile_logs
     WHERE row_id = 'retention-example'
   ) THEN
-    RAISE EXCEPTION '14: Historical partition was not detached';
+    RAISE EXCEPTION '15: Historical partition was not detached';
   END IF;
 END;
 $$;

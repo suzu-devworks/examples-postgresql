@@ -15,7 +15,14 @@ CREATE TABLE app.customer_profiles(
   email TEXT NOT NULL
 );
 
-GRANT SELECT ON app.customer_profiles TO audit_owner;
+CREATE TABLE app.customer_contacts(
+  contact_code TEXT PRIMARY KEY,
+  customer_id UUID NOT NULL REFERENCES app.customer_profiles(id),
+  channel TEXT NOT NULL,
+  address TEXT NOT NULL
+);
+
+GRANT SELECT ON app.customer_profiles, app.customer_contacts TO audit_owner;
 
 RESET ROLE;
 SET ROLE audit_owner;
@@ -105,6 +112,11 @@ CREATE TRIGGER customer_profiles_audit
 AFTER INSERT OR UPDATE OR DELETE ON app.customer_profiles
 FOR EACH ROW
 EXECUTE FUNCTION audit.record_row_change('audit.customer_profile_logs', 'id');
+
+CREATE TRIGGER customer_contacts_audit
+AFTER INSERT OR UPDATE OR DELETE ON app.customer_contacts
+FOR EACH ROW
+EXECUTE FUNCTION audit.record_row_change('audit.customer_profile_logs', 'contact_code');
 
 CREATE TABLE app.projects(
   id UUID PRIMARY KEY,
@@ -422,7 +434,7 @@ EXECUTE FUNCTION audit.finalize_shipment_change();
 
 GRANT USAGE ON SCHEMA app TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE
-ON app.customer_profiles, app.projects, app.project_members,
+ON app.customer_profiles, app.customer_contacts, app.projects, app.project_members,
   app.shipments, app.shipment_items
 TO app_runtime;
 
