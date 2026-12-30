@@ -1,40 +1,40 @@
-# 監査パターン
+# Auditing Patterns
 
-このディレクトリでは、監査や調査のためにデータベースの変更履歴を保存する方法を検討します。
-以下のパターンごとに、設計メモと実行可能な PostgreSQL のサンプルを用意します。
+This directory explores ways to preserve database change history for auditing and investigation.
+Each pattern includes design notes and an executable PostgreSQL example.
 
-| パターン | 内容 | 状態 |
+| Pattern | Description | Status |
 | --- | --- | --- |
-| [監査ログ](./audit-log/README.md) | 行の変更とトランザクションのコンテキストをデータベース内に記録する | SQL サンプルあり |
+| [Audit log](./audit-log/README.md) | Records row changes and transaction context in the database | SQL sample available |
 
-## 対象範囲
+## Scope
 
-このディレクトリでは、データベースの変更を監査や調査に利用できる形で記録するパターンを扱います。
-各パターンの対象操作、保存内容、実装方法は、それぞれのサンプルで説明します。
+This directory covers patterns for recording database changes in a form that can be used for auditing and
+investigation. Each sample describes the operations it covers, what it stores, and how it is implemented.
 
-監査ログは、バックアップ、イベントソーシング、変更データキャプチャ（CDC）の代替ではありません。
-それぞれ目的が異なるため、必要に応じて他の方式と併用します。
+Audit logs are not a replacement for backups, event sourcing, or change data capture (CDC).
+These approaches serve different purposes and can be used together when needed.
 
-## 監査に関する責任分担
+## Responsibilities for Auditing
 
-データベースが検出できる変更と、アプリケーションが把握している業務操作は分けて考えます。
-利用者に表示するイベントの説明や長期保存方針は、アプリケーションや専用の監査サービス側で
-管理する方が適切な場合があります。
+Distinguish changes that the database can detect from business operations known to the application.
+Event descriptions shown to users and long-term retention policies may be better managed by the
+application or a dedicated auditing service.
 
-責任範囲の目安は次のとおりです。
+The following table provides guidance on responsibilities.
 
-| 項目 | 主な責任範囲 | 理由 |
+| Area | Primary responsibility | Reason |
 | --- | --- | --- |
-| 行の変更 | データベース | アプリケーションの処理経路に依存せず、変更を検出できる |
-| トランザクションのコンテキスト | データベース | 監査レコードを書き込んだトランザクションを識別できる |
-| 業務操作のコンテキスト | アプリケーション | 利用者の 1 操作が複数の行やトランザクションにまたがることがある |
-| 保存とアーカイブ | 運用とアプリケーション | 法的要件、組織の方針、ストレージ制約によって要件が異なる |
-| 監査情報へのアクセス | データベースとアプリケーション | 読み取り権限と画面は、書き込み権限とは独立して制限する必要がある |
+| Row changes | Database | Detects changes independently of application processing paths |
+| Transaction context | Database | Identifies the transaction that wrote each audit record |
+| Business operation context | Application | A single user operation can span multiple rows or transactions |
+| Retention and archiving | Operations and application | Requirements vary with legal obligations, organizational policies, and storage constraints |
+| Access to audit information | Database and application | Read permissions and user interfaces must be restricted independently of write permissions |
 
-## セキュリティ上の考慮事項
+## Security Considerations
 
-- リカバリに必要なデータの唯一のコピーとして監査レコードを使用しない
-- 監査レコードへの書き込みと読み取りの権限を分け、必要な利用者やロールに限定する
-- 特権ロールやスキーマ変更など、通常の変更履歴に含まれない操作の扱いを決める
-- 秘密情報や不要な個人情報を監査レコードへ複製しない
-- 本番環境で使用する前に、保存、アーカイブ、削除の方針を定めてテストする
+- Do not use audit records as the only copy of data required for recovery.
+- Separate read and write permissions for audit records and limit them to the necessary users and roles.
+- Define how to handle operations not covered by ordinary change history, such as privileged-role actions and schema changes.
+- Do not copy secrets or unnecessary personal information into audit records.
+- Define and test retention, archiving, and deletion policies before production use.

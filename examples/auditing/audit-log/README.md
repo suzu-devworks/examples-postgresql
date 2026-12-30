@@ -1,350 +1,342 @@
-# PostgreSQL における監査ログ
+# Audit Logging in PostgreSQL
 
-このディレクトリでは、監査や調査のためにテーブルの変更履歴を残す方法を検討します。
-また、推奨案の検証中も代替案や採用しなかった案を残し、設計判断の経緯を振り返れる
-検討場所として扱います。
+This directory explores how to preserve table change history for auditing and investigation.
+It also retains alternatives and rejected approaches while the recommended design is being tested,
+so the reasoning behind design decisions can be revisited.
 
-ここで扱う PostgreSQL 固有の実装は、テストによって制約が見つかった場合に
-変更する可能性があります。
+The PostgreSQL-specific implementation may change if testing reveals constraints.
 
-共通の対象範囲と責任分担は、[監査パターン](../README.md)を参照してください。
+See [Auditing Patterns](../README.md) for the shared scope and division of responsibilities.
 
-## 背景と要件
+## Background and Requirements
 
-当初の目的は、アプリケーションの各機能が個別に監査処理を実装しなくても、
-データベースの変更を記録できるようにすることです。監査レコードは、対象データの変更と
-同じトランザクションで書き込みます。
+The original goal is to record database changes without requiring each application feature to
+implement its own auditing logic. Audit records are written in the same transaction as the
+changes to the target data.
 
-次の要件を基に検討します。
+The following requirements guide the discussion:
 
-- テーブルごとの操作（`INSERT`、`UPDATE`、`DELETE`）による変更履歴を記録する。
-- 変更内容を監査や調査に利用できる形で記録する
-- 1 つのトランザクションで作成されたレコードを同じまとまりとして識別できるようにする
-- 変更したアプリケーション利用者を識別できるようにする
-- 通常のアプリケーション処理を経由しない変更もデータベース側で記録できるようにする
-- `DELETE` → `INSERT` での洗い替えを更新とみなす場合の表現を検討する
-- 保存期間と、期限切れレコードを効率的に削除する方法を決める
+- Record the history of `INSERT`, `UPDATE`, and `DELETE` operations for each table.
+- Record changes in a form useful for auditing and investigation.
+- Identify records created in the same transaction as part of the same group.
+- Identify the application user who made a change.
+- Record changes at the database layer even when they bypass normal application processing.
+- Explore how to represent a `DELETE` followed by an `INSERT` as an update.
+- Determine a retention period and an efficient way to delete expired records.
 
-ここでは、データベースが把握できる行単位の変更とトランザクションのコンテキストを
-証跡として保存することを対象にします。
+The scope is to preserve row-level changes and the transaction context available to the database
+as evidence.
 
-## 用語
+## Terminology
 
-| 用語 | 意味 |
+| Term | Meaning |
 | --- | --- |
-| 監査イベント | 1 件の論理的なデータベース変更を表す履歴レコード |
-| データベース行変更 | トリガーが検出する物理的な `INSERT`、`UPDATE`、`DELETE` |
-| トランザクショングループ | 1 つのデータベーストランザクションが書き込んだ監査イベントの集まり |
-| PostgreSQL のトランザクション ID | `pg_current_xact_id()` が返す 64 ビットの `xid8`。1 つのトランザクションを技術的にまとめるために使用する |
-| 業務変更 | 複数のデータベース行を変更する可能性がある、利用者から見た 1 回の操作 |
-| 論理行識別子 | 削除後に再挿入された行が同じ業務データかを判断するためのキー |
-| 保存期間 | 監査レコードを参照可能な状態で保持する期間 |
+| Audit event | A history record representing one logical database change |
+| Database row change | A physical `INSERT`, `UPDATE`, or `DELETE` detected by a trigger |
+| Transaction group | The audit events written by one database transaction |
+| PostgreSQL transaction ID | The 64-bit `xid8` returned by `pg_current_xact_id()`; used to group records from one transaction |
+| Business change | One operation from the user's perspective; it may change multiple database rows |
+| Logical row identifier | A key used to determine whether a row reinserted after deletion represents the same business data |
+| Retention period | The period during which audit records remain available for reference |
 
-トランザクショングループと業務変更は、必ずしも同じではありません。たとえば、
-アプリケーションの 1 回のリクエストが複数のトランザクションを使用する場合や、
-1 つのトランザクションに互いに関係のない操作が含まれる場合があります。
-データベースだけでは分からない意味を推測せず、利用可能なまとまり方の情報を明示して
-保持する必要があります。
+A transaction group and a business change are not necessarily the same. For example, one application
+request might use several transactions, or one transaction might contain unrelated operations.
+The database should not infer meaning it cannot determine; it should explicitly preserve the
+available grouping information.
 
-## 検討した方式
+## Approaches Considered
 
-### 監査ログの保存方式
+### Audit Log Storage
 
-データベース製品が提供するテンポラル機能と Flashback 機能は、ここで扱う保存方式の
-検討対象外とします。これらは製品や構成に強く依存するため、必要になった場合は別の
-トピックとして扱います。
+Temporal and Flashback features provided by database products are outside the scope of this
+storage discussion. They depend heavily on the product and configuration and can be addressed
+separately if needed.
 
-変更データキャプチャ（CDC）は履歴の保存方式ではなく、変更を検出して保存先へ
-連携する方式です。そのため、後述する「変更の記録方式」では候補として扱いますが、
-同一トランザクション内でログを書き込まないため、初期サンプルの対象外とします。
+Change data capture (CDC) is not a history storage method; it detects changes and forwards them
+to a destination. It is therefore considered under “Change Recording Methods” below, but it is
+outside the initial sample because it does not write logs in the same transaction.
 
-| 方式 | メリット | デメリット | 状態 |
+| Approach | Advantages | Disadvantages | Status |
 | --- | --- | --- | --- |
-| 元のテーブルにリビジョン行を追加する | 現在と過去の版を同じテーブルで管理でき、時点を指定した検索もできる | 現在行を取得する全検索に履歴状態の条件が必要になり、安定した現在行への参照も複雑になる | 対象外 |
-| 元のテーブルに有効期間列を追加する | 未来の設定も含めて有効期間ごとの値を保持できる | 有効期間、更新日時、訂正日時は別の概念であり、監査ログが自動的に実現されるわけではない | 保留 |
-| 対象テーブルごとに、型付き列を持つ専用の履歴テーブルを作る | 型付き列を維持でき、有用なインデックスを定義しやすい | テーブルごとに履歴テーブルと移行処理が必要になる | 対象外 |
-| ドメインごとに、行イメージを `jsonb` で保存する履歴テーブルを作る | 多数のテーブルを扱え、変更前後の行を完全に保存できる | 列単位の検索や外部キーに近い関連付けは使いにくい | サンプルで検証済み |
+| Add revision rows to the original table | Keeps current and past versions in the same table and allows point-in-time queries | Every query for current rows needs a history-state condition; stable references to current rows are also more complex | Out of scope |
+| Add validity-period columns to the original table | Can retain values for each validity period, including future settings | Validity periods, update times, and correction times are different concepts; this does not automatically provide audit logging | Deferred |
+| Create a dedicated history table with typed columns for each target table | Retains typed columns and makes useful indexes easier to define | Requires a history table and migration logic for each table | Out of scope |
+| Create a history table per domain that stores row images as `jsonb` | Can handle many tables and preserve complete before-and-after images | Column-level queries and foreign-key-like relationships are less convenient | Verified in the sample |
 
-PostgreSQL の `jsonb` は異なるテーブルの値を保存できるため、汎用テーブルはこの
-リポジトリの実験に適しています。ただし、履歴列を頻繁に検索したり、履歴をほかの
-テーブルと結合したりするアプリケーションに最適とは限りません。
+PostgreSQL's `jsonb` can store values from different tables, making a generic table suitable for
+this repository's experiments. However, it is not necessarily optimal for applications that
+frequently query history columns or join history to other tables.
 
-有効期間列の方式だけは保留とします。未来の設定を保持できるのはこの方式に特徴的な
-利点であり、監査ログとは別の検討ですが、マスターテーブルの設計方式として検討の
-余地があります。
+Only the validity-period approach is deferred in this table. Its ability to retain future settings
+is a distinctive advantage. Although it is separate from auditing, it merits further consideration
+as a design approach for reference tables.
 
-### 変更の記録方式
+### Change Recording Methods
 
-| 方式 | メリット | デメリット | 状態 |
+| Approach | Advantages | Disadvantages | Status |
 | --- | --- | --- | --- |
-| データベーストリガー | アプリケーション層の実装や変更経路に依存せず、直接 SQL も対象にできる | データベース固有の実装になり、操作者や操作理由は別途渡す必要がある | 暫定候補 |
-| アプリケーションサービス | 利用者や操作理由を直接取得しやすく、アプリケーションの文脈を反映できる | アプリケーションの更新経路に依存する。実装修正や共通処理を通らない変更によって、記録漏れが起こり得る | 対象外 |
-| ストアドプロシージャ | 更新と監査の入口を集約でき、操作者や理由も引数で受け取れる | 更新条件、更新列、一括更新、部分更新などのバリエーションを API として用意すると複雑になる | 対象外 |
-| 変更データキャプチャ（CDC） | アプリケーションの更新処理を変更せず、コミット済みの変更を監査ログへ連携できる | 元データと別トランザクションになる。変更の取り出し基盤が必要で、操作者や業務上の意味は別途関連付ける | 保留 |
+| Database triggers | Independent of application logic and change paths; can cover direct SQL | PostgreSQL-specific; the actor and operation reason must be supplied separately | Provisional candidate |
+| Application service | Can capture the user, reason, and application context directly | Depends on application update paths; changes outside shared logic, such as direct SQL or migration processing, can be missed | Out of scope |
+| Stored procedures | Centralizes update and audit entry points; can receive actor and reason as arguments | Supporting arbitrary update conditions, columns, bulk updates, and partial updates adds API and maintenance complexity | Out of scope |
+| Change data capture (CDC) | Can forward committed changes to an audit log without modifying application updates | Runs in a separate transaction from the source data; requires capture infrastructure and separate links to users and business meaning | Deferred |
 
-#### データベーストリガー
+#### Database Triggers
 
-通常とは異なる SQL 経路から変更された場合でも、行単位の監査イベントを
-記録しやすくなります。ただし、操作者情報をデータベースだけから特定できるとは限らず、
-接続またはトランザクションのコンテキストを別途渡す必要があります。
+Triggers make it easier to record row-level audit events even when changes come through unusual SQL
+paths. However, the database cannot always identify the actor from its own information; actor context
+must be supplied separately through the connection or transaction.
 
-再利用可能なトリガー関数は、対象データの変更と同じトランザクション内でイベントを
-記録します。業務トランザクションがロールバックされれば、対応する監査レコードも
-ロールバックされます。
+A reusable trigger function records events in the same transaction as the target data change.
+If the business transaction rolls back, the corresponding audit records also roll back.
 
-#### アプリケーションサービス
+#### Application Service
 
-監査ログの記録を業務処理に組み込めるため、利用者、操作理由、API などの文脈を直接残せます。
-一方で、共通サービスを通らない直接 SQL、移行処理、運用ツールからの変更が記録漏れになる
-可能性があります。また、記録処理の実装がアプリケーション側の設計と更新経路に依存するため、
-データベース上での記録方法を検討するこのトピックでは対象外とします。
+Incorporating audit logging into business processing allows the user, operation reason, API, and
+other context to be recorded directly. However, direct SQL, migrations, and operational tools
+that bypass the shared service can miss records. The implementation also depends on application
+design and update paths, so this topic excludes it in favor of database-side recording.
 
-#### ストアドプロシージャ
+#### Stored Procedures
 
-テーブルへの直接更新を禁止し、ストアドプロシージャだけを更新入口にできる場合は、
-更新処理と監査記録を 1 か所に集約できます。任意の更新条件や更新項目を受け入れようとすると
-引数とプロシージャの種類が増え、更新経路の保守も複雑になります。そのため、このトピックでは
-対象外とします。
+If direct updates are prohibited and stored procedures are the only update entry point, updates and
+audit recording can be centralized. Accepting arbitrary update conditions and columns increases
+the number of arguments and procedures and complicates maintenance. This topic therefore excludes
+that approach.
 
-#### 変更データキャプチャ（CDC）
+#### Change Data Capture (CDC)
 
-CDC でコミット済みの変更イベントを取得し、監査ログへ `INSERT` できます。
-ただし、元データのコミット後に処理されるため、元データと監査ログの原子性は保証されません。
-再送による重複や CDC 基盤の停止、利用者情報との関連付けも考慮する必要があります。
-現時点では機能を十分に理解していないため、特徴と要件への適合性を確認した後に、
-採用可否を再検討する方式として保留します。
+CDC can obtain committed change events and `INSERT` them into an audit log. However, it processes
+changes after the source data commits, so atomicity between the source data and audit log is not
+guaranteed. Duplicate delivery, CDC outages, and links to user information must also be considered.
+The feature is not yet sufficiently understood; it remains deferred pending further investigation
+of its characteristics and suitability.
 
-変更の記録方式自体は検討事項として残しますが、このリポジトリで最初に作成する
-実行可能なサンプルでは、トリガー方式を検証対象とします。
+The recording method remains open for discussion, but the initial executable sample verifies
+the trigger approach.
 
-### 記録する変更内容
+### What to Record
 
-| 方式 | メリット | デメリット |
+| Approach | Advantages | Disadvantages |
 | --- | --- | --- |
-| 操作と変更前後の完全な行を記録する | 当時の状態をそのまま再構成しやすい | レコードサイズと機密情報の重複が増える |
-| `INSERT` と `UPDATE` では変更後の行を、`DELETE` では削除前の行を記録する | 操作ごとに必要な状態を残せ、完全な変更前後より保存量を抑えやすい | `UPDATE` の前回値を知るには過去の監査レコードをたどる必要がある |
-| 変更前と変更後の差分だけを記録する | 保存量を抑えやすく、変更箇所が明確 | スキーマ変更の影響を受けやすく、当時の状態を再構成する処理が必要 |
+| Record the operation and complete before-and-after rows | Makes it easy to reconstruct the state at that time | Increases record size and duplication of sensitive information |
+| Record the after image for `INSERT` and `UPDATE`, and the before image for `DELETE` | Retains the state needed for each operation and can reduce storage compared with complete before-and-after images | Previous `UPDATE` values require following earlier audit records |
+| Record only the difference between before and after | Can reduce storage and makes changed fields clear | More sensitive to schema changes; reconstructing the state at that time requires additional processing |
 
-完全な行イメージを採用する場合、イベントごとの基本形は次のとおりです。
+With complete row images, the basic shape for each event is as follows:
 
-| イベント | 変更前イメージ | 変更後イメージ |
+| Event | Before image | After image |
 | --- | --- | --- |
-| `INSERT` | `NULL` | 追加した行 |
-| `UPDATE` | 更新前の行 | 更新後の行 |
-| `DELETE` | 削除した行 | `NULL` |
+| `INSERT` | `NULL` | Inserted row |
+| `UPDATE` | Row before the update | Row after the update |
+| `DELETE` | Deleted row | `NULL` |
 
-行イメージの保存量だけを比較すると、変更前後方式は変更後方式に対して
-`UPDATE` の割合だけ増加し、すべてが `UPDATE` の場合でも最大で約 2 倍です。
-実際には日時や更新元などの共通情報も含まれるため、ログ全体での差はさらに小さくなります。
-ただし、行が大きく、一部の列だけを頻繁に更新する場合は、変更前後方式の重複が影響しやすくなります。
+Comparing only row-image storage, before-and-after images increase storage relative to after-only
+images in proportion to `UPDATE` operations. Even if all operations are updates, the maximum is
+approximately twice as much. Actual logs also contain common information such as timestamps and
+source identifiers, so the difference across complete logs is smaller. Nevertheless, duplication
+can matter when rows are large and only a few columns are updated frequently.
 
-`UPDATE` では変更前と変更後の両方を保持します。変更した列だけを残すと文脈が失われ、
-後から解釈するときに当時のスキーマ移行履歴も必要になります。
+For `UPDATE`, both before and after images are retained. Recording only changed columns loses
+context and requires the schema migration history when interpreting the record later.
 
-初期サンプルの汎用履歴テーブルでは、次の情報を保存します。
+The generic history table in the initial sample stores the following information:
 
-| 列の用途 | 例 |
+| Column purpose | Example |
 | --- | --- |
-| 監査ログの識別 | ログ ID、日時 |
-| 更新元の識別 | スキーマ、テーブル、主キーまたは論理行識別子 |
-| 変更内容 | 操作、変更前イメージ、変更後イメージ |
-| トランザクションのコンテキスト | PostgreSQL のトランザクション ID |
-| 操作者のコンテキスト | アプリケーション利用者、データベースロール |
-| 保存期間管理用メタデータ | イベント日時から導出するパーティション境界 |
+| Audit log identification | Log ID and timestamp |
+| Source identification | Schema, table, primary key, or logical row identifier |
+| Change details | Operation, before image, and after image |
+| Transaction context | PostgreSQL transaction ID |
+| Actor context | Application user and database role |
+| Retention-management metadata | Partition boundaries derived from the event timestamp |
 
-機密性の高い値には別の方針が必要です。元のテーブルにパスワード、トークン、シークレット、
-または監査ストアに複製してはいけない値が含まれる場合、行全体を保存するのは適切では
-ありません。
+Sensitive values require a separate policy. If a source table contains passwords, tokens, secrets,
+or values that must not be copied to the audit store, storing entire rows is inappropriate.
 
-## トランザクション単位のまとまり
+## Transaction Grouping
 
-同じデータベーストランザクション内の監査イベントと、利用者から見た 1 回の業務操作は、
-必ずしも一致しません。以下では、両者をまとめる方法を比較します。
+Audit events within one database transaction do not necessarily correspond to one business
+operation from the user's perspective. The following approaches compare how to group each.
 
-| 方式 | 評価 |
+| Approach | Assessment |
 | --- | --- |
-| PostgreSQL のトランザクション ID だけ | データベースが生成するため設定漏れがなく、単純に技術的なまとまりとして記録できる |
-| PostgreSQL のトランザクション ID と利用者・操作情報 | データベーストランザクションと操作者、操作の文脈を特定しやすくなる |
-| 操作 ID（UUID） | 1 件または複数のトランザクションを業務操作としてまとめられる。同じ値を後続の処理でも参照できるが、生成と設定を徹底する必要がある |
-| 監査トランザクションテーブルからデータベースシーケンスを割り当てる | 永続的な監査固有 ID を作れるが、同時実行時の処理とトリガーが複雑になる |
+| PostgreSQL transaction ID only | Generated by the database, so it cannot be omitted; simple technical grouping |
+| PostgreSQL transaction ID plus user and operation information | Makes it easier to identify the database transaction, actor, and operation context |
+| Operation ID (UUID) | Can group one or more transactions as a business operation and be reused later; generation and propagation must be consistent |
+| Allocate a database sequence from an audit transaction table | Can create a persistent audit-specific ID, but concurrency handling and triggers are more complex |
 
-利用者 ID、操作理由、リクエスト ID など、変更内容そのものではない付加情報を
-ここでは「利用者・操作情報」とします。
+Additional information that is not part of the change itself, such as user ID, operation reason,
+and request ID, is called “user and operation information” here.
 
-アプリケーションは、トランザクションの開始時に操作者のコンテキストを設定します。
+The application sets actor context at the start of the transaction:
 
 ```sql
 BEGIN;
 SELECT set_config('app.user_id', 'user-123', true);
--- 業務処理の SQL
+-- Business SQL
 COMMIT;
 ```
 
-第 3 引数の `true` によって、この設定は現在のトランザクションだけに限定されます。
-セッション全体に値が残り、コネクションプール内の次のリクエストへ操作者情報が流用される
-可能性があるため、トランザクションローカルではない設定は使用しません。
+The third argument, `true`, restricts the setting to the current transaction. Do not use settings
+that are not transaction-local: leaving a value in the session could leak actor information into
+the next request in a connection pool.
 
-任意の SQL を実行できるデータベースロールは、通常、カスタム設定パラメーターを
-別の値へ変更できます。トリガーはアプリケーションから渡された値を記録しますが、
-その値の正当性を認証するものではありません。
+A database role that can execute arbitrary SQL can generally change custom configuration
+parameters to a different value. The trigger records the value supplied by the application;
+it does not authenticate that value.
 
 ### `xid8`
 
-PostgreSQL で使用するトランザクション ID は、`pg_current_xact_id()` が返す
-64 ビットの `xid8` です。
+The PostgreSQL transaction ID is the 64-bit `xid8` returned by `pg_current_xact_id()`.
 
-従来の 32 ビット `xid` は周回するため、永続的な一意識別子として保存する用途には
-注意が必要です。`xid8` はこの周回問題を避けるための完全なトランザクション ID ですが、
-それでも業務操作を一意に表す識別子ではありません。複数行を同じトランザクションに
-まとめるための技術的な ID として扱います。
+The older 32-bit `xid` wraps around and requires care when used as a persistent unique identifier.
+`xid8` is a full transaction ID that avoids this wraparound issue, but it still does not uniquely
+identify a business operation. Treat it as a technical ID for grouping rows in the same transaction.
 
-### 操作 ID（UUID）
+### Operation ID (UUID)
 
-操作 ID には UUID を使用できます。アプリケーションまたはデータベースのどちらで
-生成するかは実装方針として選べますが、監査ログでは同じ操作 ID を使用します。
-複数のトランザクションを 1 件の業務操作として扱う場合は、アプリケーション側で
-発行して各トランザクションへ渡す必要があります。
+A UUID can be used as an operation ID. The application or database can generate it, but the audit
+log must use the same value. If multiple transactions represent one business operation, the
+application must issue the ID and pass it to each transaction.
 
-1 トランザクション内だけをまとめる場合は、その開始時にデータベースで UUID を生成し、
-`app.operation_id` として設定できます。
+To group only one transaction, the database can generate a UUID at its start and set it as
+`app.operation_id`:
 
 ```sql
 BEGIN;
 SELECT set_config('app.operation_id', gen_random_uuid()::text, true);
--- 業務処理の SQL
+-- Business SQL
 COMMIT;
 ```
 
-UUID は複数のノードや環境で独立に生成しても、実用上の一意性が高い識別子です。
-ただし、数学的に衝突しないことを保証するものではありません。また、この値をどの層が
-生成し、未設定のトランザクションをどう扱うかも決める必要があります。設定を
-トランザクションローカルにすれば、コネクションプール内の次のトランザクションへ
-操作 ID が流用されることを防げます。
+UUIDs provide high practical uniqueness even when generated independently across nodes or
+environments, but they do not mathematically guarantee no collisions. The generating layer and
+the treatment of transactions without an ID must also be decided. Transaction-local settings
+prevent operation IDs from leaking into the next pooled transaction.
 
-初期サンプルでは PostgreSQL の `xid8` を記録します。データベースだけでは十分なまとまりを
-表現できない場合、後から操作 ID（UUID）を追加できます。
+The initial sample records PostgreSQL's `xid8`. An operation ID (UUID) can be added later if
+database-only grouping is insufficient.
 
-## 親子関係にあるテーブルの履歴
+## History for Parent-Child Tables
 
-親テーブルと子テーブルを別々の独立した履歴として残すか、親を単位として子を含む
-集合として残すかを先に決める必要があります。`DELETE` → `INSERT` による洗い替えは、
-特に子テーブルで発生しやすいため、この判断が履歴の見え方に影響します。
+Decide whether to record parent and child tables as independent histories or as a single set
+centered on the parent. A `DELETE` followed by an `INSERT` is particularly common for child
+tables, so this choice affects how history appears.
 
-| 方式 | メリット | デメリット |
+| Approach | Advantages | Disadvantages |
 | --- | --- | --- |
-| 親子をテーブルごとに記録する | 実際の行変更を直接記録でき、各テーブルの汎用トリガーを再利用しやすい | 1 回の業務変更が複数の履歴に分かれる。子を洗い替えた場合、変更前後の集合をつなげるにはトランザクションや論理識別子を照合する必要がある |
-| 親を単位に子を含む集合として記録する | その時点の親子関係を 1 件のスナップショットとして確認でき、子の洗い替えでも業務上の変更を表しやすい | 親子構造ごとの実装が必要になる。小さな変更でも集合を再保存するため、容量と取得コストが増える |
+| Record parent and child separately | Directly records actual row changes and allows reuse of generic triggers for each table | One business change can span multiple history records; matching child replacements requires comparing transactions or logical identifiers |
+| Record the parent and children as a set | Shows the parent-child relationship as one snapshot at that time and can represent child replacements as a business change | Requires implementation for each parent-child structure; resaving the set even for small changes increases storage and retrieval costs |
 
-親子を別々に記録する場合は、各行の変更が監査ログで確認できます。ただし、親の更新前後と
-子の追加・削除をトランザクションで関連付けても、業務上「1 回の更新」に見えるとは限りません。
+Recording parent and child separately makes each row change visible. However, linking parent
+updates and child additions or deletions by transaction does not necessarily present them as
+one business update.
 
-親を単位とする集合では、たとえば `{"parent": {...}, "children": [...]}` のように、
-親と子の関係をまとめて保存します。子の `id` が洗い替えのたびに変わる場合でも、業務上の
-順序や業務キーを基に変更前後の集合を比較できます。その一方で、子を含まない部分的な更新でも
-履歴へ重複データが入らないよう、対象範囲と正規化方法を決める必要があります。
+A parent-centered set can store a structure such as `{"parent": {...}, "children": [...]}`.
+Even when a child `id` changes on each replacement, the before-and-after sets can be compared
+using business order or keys. Determine the scope and normalization method so that partial
+updates not involving children do not unnecessarily duplicate data.
 
-親子を集合として管理する場合は、親を起点に変更前後を取得できること、
-子の不要な列や採番 ID を比較対象から除外すること、同じ親への同時更新を一貫して処理できる
-ことも検証します。
+When managing parent and children as a set, also verify that before-and-after states can be
+retrieved starting from the parent, unnecessary child columns and generated IDs can be excluded
+from comparisons, and concurrent updates to the same parent are handled consistently.
 
-## `DELETE` の直後に `INSERT` する場合
+## `INSERT` Immediately After `DELETE`
 
-この操作には、妥当な解釈が 2 つあります。
+There are two reasonable interpretations of this operation.
 
-### 物理イベントをそのまま残す
+### Preserve Physical Events
 
-`DELETE` と `INSERT` を別々のイベントとして記録し、トランザクショングループで関連付けます。
-これは、PostgreSQL が実際に実行した操作を最も単純かつ直接的に表す方式です。
+Record `DELETE` and `INSERT` as separate events and link them through the transaction group.
+This is the simplest and most direct representation of what PostgreSQL actually executed.
 
-| 結果 | `DELETE` | `INSERT` |
+| Result | `DELETE` | `INSERT` |
 | --- | --- | --- |
-| 監査履歴 | 1 イベント | 1 イベント |
-| 複雑さ | 低い | 低い |
-| 解釈 | アプリケーションの処理パターンを把握する必要がある | アプリケーションの処理パターンを把握する必要がある |
+| Audit history | 1 event | 1 event |
+| Complexity | Low | Low |
+| Interpretation | Requires knowing the application's processing pattern | Requires knowing the application's processing pattern |
 
-暫定的には、この方式を既定とします。トリガー側で推測せず、実際のデータベース操作を
-保持できます。
+This is provisionally the default: it preserves the actual database operations without guessing
+in the trigger.
 
-### 1 件の論理変更としてまとめる
+### Combine into One Logical Change
 
-同じトランザクション内で同じ論理行識別子に対して `DELETE` の後に `INSERT` が行われた
-場合、1 件の論理的な `UPDATE` イベントとして記録します。
+If `DELETE` is followed by `INSERT` for the same logical row identifier in one transaction,
+record it as one logical `UPDATE` event.
 
-これには次の処理が必要です。
+This requires:
 
-- 最初の変更前イメージと最後の変更後イメージを取得する
-- 安定した主キーまたは業務キーを用意する
-- 遅延実行またはトランザクション終了時の処理を利用する
-- 値が変わらない場合と `INSERT` 後に `DELETE` する場合の方針を決める
-- 複数行を入れ替える場合の同時実行性と性能を検証する
+- Obtaining the first before image and the final after image.
+- Providing a stable primary key or business key.
+- Using deferred execution or processing at transaction completion.
+- Defining treatment for unchanged values and for `DELETE` after `INSERT`.
+- Verifying concurrency and performance when replacing multiple rows.
 
-この方式は利用可能ですが、物理的なデータベース操作を隠し、構成要素も増やします。
-既定方式ではなく、個別の発展例として扱うのが適切です。
+This is feasible, but it hides physical database operations and adds components. It is best
+treated as a separate extension rather than the default.
 
-子を定期的に差し替える親テーブルがある場合、親を単位として集約したスナップショットを
-監査する案もあります。業務上の変更を分かりやすく表現できますが、データが重複し、
-関係するすべての親子テーブルを一貫して処理に参加させる必要があります。
+For a parent whose children are regularly replaced, an aggregate snapshot centered on the
+parent is another option. It can make business changes easier to understand, but duplicates
+data and requires all participating parent-child tables to be handled consistently.
 
-## 遅延トリガーによる親子履歴の集約
+## Aggregating Parent-Child History with Deferred Triggers
 
-PostgreSQL の遅延制約トリガー（`CONSTRAINT TRIGGER` の `DEFERRABLE`）を使えば、
-親子の変更がすべて終わった後に履歴を生成できる可能性があります。通常の `AFTER` トリガーは
-各行の変更時点で実行されるため、子を洗い替えている途中の状態を保存してしまうことがあります。
-遅延トリガーなら、トランザクション終了時に親子の最終状態をまとめて確認できます。
+PostgreSQL's deferrable constraint triggers (`CONSTRAINT TRIGGER` with `DEFERRABLE`) can generate
+history after all parent-child changes have completed. Ordinary `AFTER` triggers run at each row
+change and can capture intermediate states during child replacement. A deferred trigger can
+inspect the final parent-child state at transaction completion.
 
-| 項目 | 期待できること | 注意点 |
+| Area | Expected behavior | Caveat |
 | --- | --- | --- |
-| 実行時点 | トランザクション終了時の状態を基に履歴を作れる | `SET CONSTRAINTS ... IMMEDIATE` により、想定より早く実行される場合がある |
-| 親子の集約 | 同じ親 ID に対する複数の子変更を 1 件の履歴にまとめられる可能性がある | 親に変更がなく子だけを変更する場合も、対象の親 ID を確実に収集する必要がある |
-| 変更前の保持 | 変更対象の親 ID を作業テーブルへ退避し、トランザクション終了時に変更後と組み合わせられる | 変更前の親子集合も、遅延トリガーが動く前に取得または退避する必要がある |
-| 同一トランザクション内の洗い替え | `DELETE` と `INSERT` の途中状態ではなく、最終状態を変更前とともに記録できる | 現在の実装は変更前後が同じ場合も 1 件記録する。差分がない場合の抑制は未実装で、子の順序や一時的な採番値の正規化が必要になる |
-| 障害とロールバック | 元データと監査ログは同じトランザクションで処理できる | 遅延実行時のエラーもコミットを失敗させる可能性がある |
+| Execution timing | Can build history from the state at transaction completion | `SET CONSTRAINTS ... IMMEDIATE` can cause earlier execution |
+| Parent-child aggregation | Can combine multiple child changes for one parent ID into one history record | The parent ID must be collected even when only children change |
+| Preserving the before state | The affected parent ID can be staged in a work table and combined with the after state at transaction completion | The before set must also be obtained or staged before the deferred trigger runs |
+| Replacement within one transaction | Can record the final state, together with the before state, instead of intermediate `DELETE` and `INSERT` states | The current implementation records one event even when before and after match. Suppressing unchanged sets is not implemented and would require normalizing child order and temporary generated values |
+| Failures and rollback | Source data and audit logs can be processed in the same transaction | An error during deferred execution can fail the commit |
 
-遅延できるのは `AFTER` かつ行単位の制約トリガーです。したがって、遅延設定だけで
-親子履歴が自動的に集約されるわけではありません。変更前の状態を別途保持し、
-親と子から同じ親 ID を収集する必要があります。具体的な実装は[方式ごとの実装](#方式ごとの実装)、
-確認済みの動作は[検証結果](#検証結果)を参照してください。
-同時更新と大量データの扱いは、[追加の検証候補](#追加の検証候補)に残しています。
+Only `AFTER` row-level constraint triggers can be deferred. A deferred setting alone does not
+automatically aggregate history. The before state must be preserved separately, and both parent
+and child changes must identify the same parent ID. See [Sample Implementations](#sample-implementations)
+for details and [Verification Results](#verification-results) for verified behavior.
+Concurrent updates and large data sets remain in [Additional Verification Candidates](#additional-verification-candidates).
 
-## 保存期間と削除
+## Retention and Deletion
 
-保存期間は、保存方式だけから決められるものではありません。運用、法務、業務上の要件から
-決定する必要があります。
+Retention cannot be determined from the storage method alone. It must be decided from operational,
+legal, and business requirements.
 
-監査テーブルをイベント日時でパーティション分割すると、期限切れデータを予測可能な手順で
-削除できます。
+Partitioning an audit table by event timestamp allows expired data to be deleted in predictable steps.
+The partition interval depends on update frequency and volume as well as retention; it need not
+be the same for every audit log.
 
-パーティションの期間は、保存期間だけでなく履歴テーブルの更新頻度と容量から決めます。
-すべての監査ログで同じ期間に固定する必要はなく、対象の更新特性に応じて変更できます。
-
-| 更新頻度の目安 | パーティション期間の考え方 |
+| Approximate update frequency | Partition interval |
 | --- | --- |
-| 低い | 半年や年など、管理対象が増えすぎない期間を選ぶ |
-| 中程度 | 四半期ごとに分け、削除単位と管理コストのバランスを取る |
-| 高い | 月ごとや日ごとに分け、1 パーティションあたりの容量とメンテナンス時間を抑える |
+| Low | Choose a period such as six months or a year to avoid too many managed objects |
+| Medium | Quarterly partitions balance deletion units and management cost |
+| High | Monthly or daily partitions limit the volume and maintenance time per partition |
 
-1. 今後使用するパーティションを事前に作成する
-2. 保存期間外になったパーティションを検出する
-3. 方針で許可されていれば、パーティションをデタッチして退避する
-4. 不要になったパーティションを削除する
+1. Create future partitions in advance.
+2. Detect partitions that are outside the retention period.
+3. Detach and archive them if permitted by policy.
+4. Delete partitions that are no longer needed.
 
-パーティション単位の削除は、数百万行を 1 行ずつ削除するより効率的な場合が多くあります。
-外部キーや保存期間用のインデックスが、採用する方式を妨げないこともサンプルで確認します。
+Deleting by partition is often more efficient than deleting millions of rows individually.
+The sample also verifies that foreign keys and retention indexes do not obstruct the chosen method.
 
-初期サンプルでは、月ごとのパーティション作成や削除の運用コストを抑えるため、
-四半期ごとのパーティションを使用します。
+The initial sample uses quarterly partitions to reduce the operational cost of creating and
+deleting monthly partitions.
 
-## セキュリティ上の考慮事項
+## Security Considerations
 
-- アプリケーション実行ロールから監査レコードを参照、更新、削除できないようにする
-- 監査テーブルへの直接権限は、必要な書き込みロールと読み取りロールだけに付与する
-- `SECURITY DEFINER` のトリガー関数には、明示的で安全な `search_path` を設定する
-- 通常のアプリケーション接続では、関数の所有ロールを使用しない
-- 権限のある管理者による直接変更には、別の運用監査方針を用意する
-- `TRUNCATE` は行トリガーを起動しないため、監査の完全性が必要な場合は権限を禁止する
-- 機密情報を含む行イメージには、マスキングまたは明示的な列除外方針を適用する
+- Prevent the application runtime role from reading, updating, or deleting audit records.
+- Grant direct audit-table permissions only to the necessary write and read roles.
+- Set an explicit, safe `search_path` on `SECURITY DEFINER` trigger functions.
+- Do not use function owner roles for normal application connections.
+- Define a separate operational audit policy for direct changes by privileged administrators.
+- `TRUNCATE` does not fire row triggers; prohibit it if audit completeness is required.
+- Apply masking or an explicit column-exclusion policy to sensitive row images.
 
-## 方式ごとの実装
+## Sample Implementations
 
 ```mermaid
 erDiagram
@@ -436,92 +428,95 @@ erDiagram
 ```
 
 > [!NOTE]
-> ER 図中の `name` は PostgreSQL のシステム用の文字列型です。テーブル名やロール名などの
-> 識別子を格納する型で、標準設定では最大 63 バイトです。業務上の名前には通常 `text` を使います。
+> `name` in the ER diagram is PostgreSQL's system string type for identifiers such as table
+> and role names. With the default configuration, it can hold up to 63 bytes. Use `text` for
+> ordinary business names.
 
-1 つの監査テーブルをすべてのドメインで共有せず、ドメインごとに履歴テーブルを作成します。
+History tables are created per domain rather than sharing one audit table across all domains.
 
-1. `customer_profiles` と `customer_contacts` は、変更前後の行全体を `jsonb` として
-   同じ `customer_profile_logs` に保存する。ドメイン単位の汎用履歴テーブルとして扱い、
-   `schema_name`、`table_name`、`row_id` で更新元を区別する。主キーは `UUID` と `TEXT` の
-   異なる列を使用し、トリガー引数でそれぞれのキー列を指定する。
-2. `projects` と `project_members` は、変更した各行に加えて親を起点とした
-   `project_logs.parent_snapshot` を保存する。履歴を検索するときの単位を親 ID に固定する。
-3. `shipments` と `shipment_items` の両方にトリガーを設定する。`BEFORE` トリガーは、
-   トランザクション ID と親 ID をキーに最初の状態を `shipment_change_queue` へ保存する。
-   遅延制約トリガーは、変更後の状態を `shipment_logs` へ保存し、同じ親への複数変更を 1 件にまとめる。
+1. `customer_profiles` and `customer_contacts` store complete before-and-after row images as
+   `jsonb` in the same `customer_profile_logs` table. It is a generic history table for the
+   customer domain; `schema_name`, `table_name`, and `row_id` identify the source. The primary
+   keys use `UUID` and `TEXT`, respectively, and trigger arguments specify the key column.
+2. `projects` and `project_members` store each changed row and a parent-centered
+   `project_logs.parent_snapshot`. History is queried using the parent ID.
+3. Both `shipments` and `shipment_items` have triggers. The `BEFORE` trigger stores the first
+   state in `shipment_change_queue`, keyed by transaction ID and parent ID. The deferred
+   constraint trigger stores the after state in `shipment_logs`, combining multiple changes to
+   the same parent into one event.
 
-## ロール構成
+## Roles
 
-業務データと監査データでは、所有者と実行ロールを分けます。
+Business data and audit data have separate owner and runtime roles.
 
-| ロール | 種別 | 権限 |
+| Role | Type | Permissions |
 | --- | --- | --- |
-| `app_owner` | `NOLOGIN` | `app` スキーマと業務テーブルを所有する |
-| `app_runtime` | `LOGIN` | 業務テーブルを操作でき、監査テーブルにはアクセスできない |
-| `audit_owner` | `NOLOGIN` | `audit` スキーマ、監査テーブル、監査関数を所有する |
-| `audit_runtime` | `LOGIN` | 監査履歴を参照できるが、追加、更新、削除はできない |
+| `app_owner` | `NOLOGIN` | Owns the `app` schema and business tables |
+| `app_runtime` | `LOGIN` | Can operate on business tables but cannot access audit tables |
+| `audit_owner` | `NOLOGIN` | Owns the `audit` schema, audit tables, and audit functions |
+| `audit_runtime` | `LOGIN` | Can read audit history but cannot insert, update, or delete it |
 
-`app_owner` には、トリガー作成に必要な `audit` スキーマの使用権限と、トリガー用関数の実行権限だけを
-付与します。監査テーブルへの直接権限は持ちません。`audit_owner` には、スナップショット生成に
-必要な業務テーブルの参照権限を付与します。
+`app_owner` is granted only `USAGE` on the `audit` schema and `EXECUTE` on the trigger functions
+needed to create triggers. It has no direct permissions on audit tables. `audit_owner` receives
+the read permissions needed on business tables to build snapshots.
 
-監査関数には `SECURITY DEFINER` と明示的な `search_path` を設定しています。対象には、
-監査テーブルへ書き込む関数と、スナップショットを読み取る関数が含まれます。
-実際のログインロールを記録するため、関数内では `SESSION_USER` を使用します。
+Audit functions use `SECURITY DEFINER` and an explicit `search_path`. This includes functions
+that write to audit tables and functions that read snapshots. The functions use `SESSION_USER`
+to record the actual login role.
 
-## 検証結果
+## Verification Results
 
-以下は [`04_tests.sql`](./sql/04_tests.sql) の実行結果です。番号は SQL 内のテスト番号に対応し、
-すべて期待どおりの結果になりました。
+The following are the results from [`04_tests.sql`](./sql/04_tests.sql). The numbers correspond
+to test numbers in the SQL; all results matched expectations.
 
-| # | グループ | 操作 | 結果 |
+| # | Group | Operation | Result |
 | --- | --- | --- | --- |
-| 1 | 汎用履歴 | `INSERT` で変更後イメージと行識別子が記録される | 成功 |
-| 2 | 汎用履歴 | `UPDATE` で変更前後の両方のイメージが記録される | 成功 |
-| 3 | 汎用履歴 | `DELETE` で変更前イメージが記録される | 成功 |
-| 4 | 汎用履歴 | `DELETE` の後に `INSERT` すると、両方の物理イベントが記録される | 成功 |
-| 5 | 汎用履歴 | 顧客ドメインの2テーブルが同じログ・トランザクションを共有し、同じ `row_id` でも区別できる | 成功 |
-| 6 | トランザクションと権限 | 同じトランザクションの複数イベントが同じ `xid8` を持つ | 成功 |
-| 7 | トランザクションと権限 | ロールバックで元データと監査イベントの両方が取り消される | 成功 |
-| 8 | トランザクションと権限 | `SET LOCAL` の操作者コンテキストが次のトランザクションへ漏れない | 成功 |
-| 9 | トランザクションと権限 | `app_runtime` は参照できず、`audit_runtime` は参照だけできる | 成功 |
-| 10 | 親子履歴 | 親子変更が親 ID 単位のスナップショットとして確認できる | 成功 |
-| 11 | 親子履歴 | 遅延トリガーが親子の複数変更を 1 件の履歴へまとめる | 成功 |
-| 12 | 親子履歴 | 遅延トリガーが途中状態ではなくトランザクション終了時の状態を記録する | 成功 |
-| 13 | 親子履歴 | `SET CONSTRAINTS ALL IMMEDIATE` でも履歴が重複または欠落しない | 成功 |
-| 14 | パーティション | `audit_owner` が新しい四半期パーティションを追加すると出力先が切り替わる | 成功 |
-| 15 | パーティション | `audit_owner` で期限切れパーティションをデタッチして削除できる | 成功 |
+| 1 | Generic history | `INSERT` records the after image and row identifier | Pass |
+| 2 | Generic history | `UPDATE` records both before and after images | Pass |
+| 3 | Generic history | `DELETE` records the before image | Pass |
+| 4 | Generic history | `DELETE` followed by `INSERT` records both physical events | Pass |
+| 5 | Generic history | Two customer-domain tables share the log and transaction, and identical `row_id` values remain distinguishable | Pass |
+| 6 | Transactions and permissions | Multiple events in the same transaction share the same `xid8` | Pass |
+| 7 | Transactions and permissions | Rollback removes both the source changes and audit events | Pass |
+| 8 | Transactions and permissions | `SET LOCAL` actor context does not leak into the next transaction | Pass |
+| 9 | Transactions and permissions | `app_runtime` cannot read audit tables; `audit_runtime` can only read them | Pass |
+| 10 | Parent-child history | Parent-child changes are verified as snapshots keyed by parent ID | Pass |
+| 11 | Parent-child history | Deferred triggers combine multiple parent-child changes into one history record | Pass |
+| 12 | Parent-child history | Deferred triggers record the final transaction state rather than an intermediate state | Pass |
+| 13 | Parent-child history | `SET CONSTRAINTS ALL IMMEDIATE` causes neither duplicate nor missing history | Pass |
+| 14 | Partitions | Adding a new quarterly partition as `audit_owner` switches the destination | Pass |
+| 15 | Partitions | `audit_owner` can detach and delete an expired partition | Pass |
 
-遅延方式のテスト 13 では、`SET CONSTRAINTS ALL IMMEDIATE` にすると、以後の変更は
-各操作時点で確定します。同じ親への変更も別々のイベントになるため、履歴は明示的な確定点ごとに分かれます。
+In deferred-trigger test 13, `SET CONSTRAINTS ALL IMMEDIATE` causes subsequent changes to
+be finalized at each operation. Changes to the same parent then produce separate events, so
+history is split at explicit finalization points.
 
-このディレクトリで、次のコマンドを実行します。
+Run the following command from this directory:
 
 ```sh
 ./run-tests.sh
 ```
 
-接続先のホストとユーザーは `PGHOST` と `PGUSER` で変更できます。スクリプトは既存の
-`demo_audit_log` データベースを削除して再作成します。
+The connection host and user can be changed with `PGHOST` and `PGUSER`. The script drops and
+recreates the existing `demo_audit_log` database.
 
-## 追加の検証候補
+## Additional Verification Candidates
 
-実行可能なサンプルで基本動作を確認した後も、導入前に次の項目を検証します。
+After verifying basic behavior, the following items should be checked before adoption.
 
-| 検証候補 | 目的 |
+| Verification candidate | Purpose |
 | --- | --- |
-| 同じ親へ同時に変更する複数トランザクションの記録順序 | 業務上の変更順序と履歴が矛盾しないことを確認する |
-| 大量の子行を洗い替えるときのスナップショット生成時間と容量 | 実運用で許容できる性能とストレージ使用量を確認する |
-| 機密列を省略またはマスキングした履歴の再構成 | 機密情報を制限しながら必要な状態を追跡できることを確認する |
-| パーティション作成やデタッチの自動運用手順 | 保存期間管理を安全かつ継続的に運用できることを確認する |
+| Recording order for concurrent transactions that change the same parent | Verify that the history does not contradict business change order |
+| Snapshot generation time and storage when replacing many child rows | Verify that performance and storage use are acceptable in production |
+| Reconstructing history when sensitive columns are omitted or masked | Verify that the required state can be tracked while limiting sensitive information |
+| Automated partition creation and detachment | Verify safe, continuous retention management |
 
-## 未決定事項
+## Open Questions
 
-次の項目は、実行可能なテストまたは運用上の判断として決定します。
+The following items will be decided through executable tests or operational judgment:
 
-- 対象に含める、または除外するテーブルと列をどう決めるか
-- シークレットや個人情報を行イメージでどのように扱うか
-- 必要な保存期間はどの程度か
-- 監査レコード参照時に完全な `jsonb` を見せるか、必要な項目だけへ制限するか
-- PostgreSQL のトランザクション ID で十分か、別の監査トランザクションテーブルが必要か
+- How to decide which tables and columns to include or exclude.
+- How to handle secrets and personal information in row images.
+- What retention period is required.
+- Whether to expose complete `jsonb` when reading audit records or restrict it to necessary fields.
+- Whether PostgreSQL's transaction ID is sufficient or a separate audit transaction table is needed.
