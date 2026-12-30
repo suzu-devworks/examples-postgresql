@@ -7,7 +7,7 @@ metadata:
     github-ref: refs/heads/main
     github-repo: https://github.com/suzu-devworks/examples-github-copilot
     github-repo-id: "1246389641"
-    github-tree-sha: c555f42d9de4fef89bdabfefceae7b4feb57f5fa
+    github-tree-sha: 960033d89d18a27c76b0da84c0365bbed102ff3a
 name: markdown-quality
 ---
 # Markdown Quality
@@ -24,11 +24,12 @@ already includes formatting.
    quoted globs to check:
 
    ```bash
-   /path/to/markdown-quality/scripts/format-md.sh --fix "path/to/file.md"
+   sh /path/to/markdown-quality/scripts/format-md.sh --fix "path/to/file.md"
    ```
 
-   Replace `/path/to/markdown-quality` with the skill's actual directory. The script runs `markdownlint-cli2`
-   and may download it if necessary.
+   Replace `/path/to/markdown-quality` with the skill's actual directory. Invoke the script with `sh` because
+   installation may remove its executable permission. The script runs `markdownlint-cli2` and may download it
+   if necessary.
 3. Fix remaining issues when possible and rerun the relevant formatter or linter to verify the changes.
    Report any issues that cannot be fixed and any command failures.
 

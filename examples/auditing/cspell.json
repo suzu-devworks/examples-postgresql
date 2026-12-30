@@ -1,0 +1,15 @@
+{
+  "version": "0.2",
+  "useGitignore": true,
+  "ignorePaths": [],
+  "dictionaryDefinitions": [],
+  "dictionaries": [],
+  "words": [
+    "resaving",
+    "xact"
+  ],
+  "ignoreWords": [],
+  "import": [
+    "../../cspell.json"
+  ]
+}
